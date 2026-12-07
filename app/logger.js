@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 
 const LOG_FILE = path.join(__dirname, 'engine.log');
+const IS_DEBUG = process.env.NODE_ENV === 'debug' || process.env.GRABVIDEO_DEBUG === '1' || process.argv.includes('--debug');
 
 // Ensure log file doesn't grow infinitely (rotate if > 5MB)
 try {
@@ -15,6 +16,9 @@ function getTime() {
 }
 
 function writeLog(level, tag, message, details = null) {
+  if (level === 'DEBUG' && !IS_DEBUG) {
+    return;
+  }
   const time = getTime();
   let line = `[${time}] [${level}] [${tag}] ${message}`;
   if (details !== null && details !== undefined) {

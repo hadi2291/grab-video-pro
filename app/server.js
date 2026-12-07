@@ -44,7 +44,10 @@ downloader.setCallbacks({
       speed: item.speed,
       eta: item.eta,
       downloadedSegments: item.downloadedSegments,
-      totalSegments: item.totalSegments
+      totalSegments: item.totalSegments,
+      phase: item.phase || 'downloading',
+      buildupPercent: item.buildupPercent || 0,
+      buildupLabel: item.buildupLabel || ''
     });
     broadcastEvent('progress', item);
   },
@@ -58,7 +61,10 @@ downloader.setCallbacks({
       error: item.error,
       filePath: item.filePath,
       totalBytes: item.totalBytes,
-      downloadedBytes: item.downloadedBytes
+      downloadedBytes: item.downloadedBytes,
+      phase: item.phase || item.status,
+      buildupPercent: item.buildupPercent || 0,
+      buildupLabel: item.buildupLabel || ''
     });
     broadcastEvent('status', item);
   }
@@ -84,7 +90,8 @@ function sendJson(res, statusCode, data) {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Private-Network': 'true'
   });
   res.end(JSON.stringify(data));
 }
@@ -126,6 +133,7 @@ const server = http.createServer(async (req, res) => {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Private-Network': 'true',
       'Access-Control-Max-Age': '86400'
     });
     return res.end();
@@ -207,14 +215,27 @@ const server = http.createServer(async (req, res) => {
       rawPageTitle.toLowerCase() !== 'new tab'
     );
 
+    let sourceHost = '';
+    try {
+      sourceHost = (body.sourceHost || new URL(url).hostname || '').replace(/^www\./i, '').toLowerCase();
+    } catch (e) { }
+
+    const reqRes = typeof body.resolution === 'string' && body.resolution.trim() ? body.resolution.trim() : 'auto';
+    const resLabel = reqRes !== 'auto' ? (/^\d+$/.test(reqRes) ? `${reqRes}p` : reqRes) : '';
+    const shortHost = sourceHost ? sourceHost.split('.')[0] : '';
+    const computedTag = (typeof body.tagName === 'string' && body.tagName.trim())
+      ? downloader.sanitizeFilename(body.tagName.trim())
+      : [resLabel, shortHost].filter(Boolean).join(' - ');
+
     let cleanFilename = '';
     if (!isYoutube && isValidPageTitle) {
       const strippedTitle = downloader.sanitizeFilename(rawPageTitle)
         .replace(/\.(mp4|webm|mkv|m3u8|ts|mp3|m4a|aac|flv|avi|mov|ogg|wav)$/i, '')
-        .slice(0, 120)
+        .slice(0, 100)
         .trim();
       if (strippedTitle.length >= 2) {
-        cleanFilename = `${strippedTitle}.${targetExt}`;
+        const tagPart = computedTag ? ` [${computedTag}]` : '';
+        cleanFilename = `${strippedTitle}${tagPart}.${targetExt}`;
       }
     }
 
@@ -228,7 +249,7 @@ const server = http.createServer(async (req, res) => {
         if (base && base.length > 2) {
           cleanFilename = downloader.sanitizeFilename(base);
         }
-      } catch (e) {}
+      } catch (e) { }
     }
 
     if (!cleanFilename || cleanFilename.length < 3) {
@@ -258,8 +279,10 @@ const server = http.createServer(async (req, res) => {
       id: crypto.randomUUID(),
       url,
       filename: cleanFilename,
+      tagName: computedTag,
+      sourceHost,
       format: detectedFormat,
-      resolution: typeof body.resolution === 'string' && body.resolution.trim() ? body.resolution.trim() : 'auto',
+      resolution: reqRes,
       pageTitle: isValidPageTitle ? rawPageTitle : cleanFilename,
       hasPageTitle: isValidPageTitle,
       pageUrl: body.pageUrl || '',

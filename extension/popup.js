@@ -23,22 +23,59 @@ function isYoutubeUrl(urlStr) {
   }
 }
 
+function extractFileProperties(item) {
+  let host = '';
+  let shortHost = '';
+  try {
+    host = new URL(item.url).hostname.replace(/^www\./i, '').toLowerCase();
+    const parts = host.split('.');
+    shortHost = parts.length >= 2 ? parts[0] : host;
+    if (shortHost.length < 3 && parts.length >= 2) {
+      shortHost = `${parts[0]}.${parts[1]}`;
+    }
+  } catch (e) {}
+
+  let quality = '';
+  if (item.selectedResolution && item.selectedResolution !== 'auto') {
+    quality = /^\d+$/.test(item.selectedResolution) ? `${item.selectedResolution}p` : item.selectedResolution;
+  } else {
+    const qMatch = (item.url + ' ' + (item.filename || '')).match(/(?:^|[^0-9])(2160p|1440p|1080p|720p|480p|360p|4K|FHD|HD)(?:[^a-z0-9]|$)/i);
+    if (qMatch) quality = qMatch[1].toUpperCase().replace('P', 'p');
+  }
+
+  const sizeLabel = item.size > 0 ? formatBytes(item.size) : (item.format === 'M3U8' ? 'HLS' : '');
+  const tagParts = [quality, shortHost, sizeLabel].filter(Boolean);
+  const tagName = tagParts.join(' - ');
+
+  return { host, shortHost, quality, sizeLabel, tagName };
+}
+
 function getEffectiveFilename(item) {
   const isYoutube = item.isYoutube || isYoutubeUrl(item.url) || (currentTab && isYoutubeUrl(currentTab.url));
+  const props = extractFileProperties(item);
+  const tagSuffix = props.tagName ? ` [${props.tagName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')}]` : '';
+
   if (!isYoutube && currentTab && currentTab.title) {
     const clean = currentTab.title
       .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 120)
+      .slice(0, 100)
       .replace(/\.(mp4|webm|mkv|m3u8|ts|mp3|m4a|aac|flv|avi|mov|ogg|wav)$/i, '');
     if (clean && clean.length >= 2 && !/^https?:\/\//i.test(clean) && clean.toLowerCase() !== 'new tab') {
       const fmt = (item.format || 'mp4').toLowerCase();
       const ext = (fmt === 'bilibili' || fmt === 'tiktok' || fmt === 'm3u8') ? 'mp4' : fmt;
-      return `${clean}.${ext}`;
+      return `${clean}${tagSuffix}.${ext}`;
     }
   }
-  return item.filename || 'video.mp4';
+  const baseName = item.filename || 'video.mp4';
+  if (tagSuffix && !baseName.includes('[')) {
+    const dotIdx = baseName.lastIndexOf('.');
+    if (dotIdx > 0) {
+      return `${baseName.slice(0, dotIdx)}${tagSuffix}${baseName.slice(dotIdx)}`;
+    }
+  }
+  return baseName;
 }
 
 const PRESET_RESOLUTIONS = [
@@ -235,14 +272,21 @@ function renderMedia() {
 
     } else {
       // Generic Video Card
+      const props = extractFileProperties(item);
       const displayName = getEffectiveFilename(item);
       const sizeText = item.size > 0 ? formatBytes(item.size) : (item.format === 'M3U8' ? 'HLS Stream' : 'Ukuran Otomatis');
+
+      const tagPills = [
+        props.quality ? `<span class="prop-tag quality">${props.quality}</span>` : '',
+        props.host ? `<span class="prop-tag host" title="${props.host}">${props.shortHost}</span>` : '',
+        `<span class="prop-tag">${sizeText}</span>`
+      ].filter(Boolean).join('');
 
       card.innerHTML = `
         <div class="card-header">
           <div class="title-wrap">
             <div class="media-title" title="${displayName}">${displayName}</div>
-            <div class="media-meta">${sizeText}</div>
+            <div class="prop-tags">${tagPills}</div>
           </div>
           <span class="format-tag ${item.format}">${item.format}</span>
         </div>
@@ -261,6 +305,16 @@ function renderMedia() {
 
       const actionsEl = card.querySelector('.card-actions');
       const resSelect = attachResolutionControl(item, card, actionsEl);
+      if (resSelect) {
+        resSelect.addEventListener('change', () => {
+          const titleEl = card.querySelector('.media-title');
+          const newName = getEffectiveFilename(item);
+          if (titleEl) {
+            titleEl.textContent = newName;
+            titleEl.title = newName;
+          }
+        });
+      }
 
       const btnApp = card.querySelector('.btn-action-primary');
       btnApp.addEventListener('click', () => sendToApp({
@@ -284,11 +338,7 @@ function renderMedia() {
 
 // Send item to Windows Desktop App Engine
 async function sendToApp(item) {
-  if (!isEngineOnline) {
-    showToast('Buka Windows App terlebih dahulu!', 3000);
-    return;
-  }
-
+  const props = extractFileProperties(item);
   try {
     const res = await fetch(`${ENGINE_URL}/api/downloads`, {
       method: 'POST',
@@ -296,36 +346,65 @@ async function sendToApp(item) {
       body: JSON.stringify({
         url: item.url,
         filename: getEffectiveFilename(item),
+        tagName: props.tagName,
+        sourceHost: props.host,
         format: item.format ? item.format.toLowerCase() : null,
         resolution: item.resolution || item.selectedResolution || 'auto',
         pageTitle: item.pageTitle || (currentTab ? currentTab.title : ''),
         pageUrl: currentTab ? currentTab.url : '',
         headers: {
-          'Referer': currentTab ? currentTab.url : ''
+          'Referer': item.referer || (currentTab ? currentTab.url : ''),
+          'User-Agent': navigator.userAgent
         }
       })
     });
 
     if (res.ok) {
+      isEngineOnline = true;
+      engineStatus.className = 'engine-status online';
+      engineStatus.innerHTML = '<span class="dot"></span><span>Windows App Siap</span>';
       showToast('✅ Berhasil dikirim ke Windows App!');
     } else {
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       showToast(data.error || 'Gagal mengirim ke App');
     }
   } catch (err) {
-    showToast('Gagal menghubungi Windows App');
+    isEngineOnline = false;
+    engineStatus.className = 'engine-status offline';
+    engineStatus.innerHTML = '<span class="dot"></span><span>App Belum Dibuka</span>';
+    showToast('Buka Windows App (Start-GrabVideo.bat) dulu!', 3000);
   }
 }
 
 // Download directly in browser fallback
 function downloadInBrowser(item) {
-  const a = document.createElement('a');
-  a.href = item.url;
-  a.download = getEffectiveFilename(item);
-  a.target = '_blank';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  const filename = getEffectiveFilename(item);
+  if (chrome.downloads && chrome.downloads.download) {
+    chrome.downloads.download({
+      url: item.url,
+      filename: filename,
+      conflictAction: 'uniquify',
+      saveAs: false
+    }, (downloadId) => {
+      if (chrome.runtime.lastError || !downloadId) {
+        const a = document.createElement('a');
+        a.href = item.url;
+        a.download = filename;
+        a.target = '_blank';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    });
+  } else {
+    const a = document.createElement('a');
+    a.href = item.url;
+    a.download = filename;
+    a.target = '_blank';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
   showToast('Memulai unduhan di browser...');
 }
 
@@ -370,6 +449,13 @@ function showToast(text, duration = 2500) {
     toastEl.style.display = 'none';
   }, duration);
 }
+
+// Real-time update when background sniffer detects new media while popup is open
+chrome.runtime.onMessage.addListener((message) => {
+  if (message.type === 'MEDIA_UPDATED' && currentTab && message.tabId === currentTab.id) {
+    loadMedia();
+  }
+});
 
 // Init
 checkEngine().then(() => {

@@ -1,10 +1,11 @@
 @echo off
 title GrabVideo Engine - Live Diagnostic Logs
 cd /d "%~dp0"
+set NODE_ENV=debug
 
 :loop
 echo ==================================================================
-echo   Memulai GrabVideo Engine (Live Logs)...
+echo   Memulai GrabVideo Engine [MODE DEBUG - Live Diagnostic Logs]...
 echo ==================================================================
 node server.js
 echo.

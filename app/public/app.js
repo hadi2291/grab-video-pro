@@ -162,14 +162,42 @@ function updateItemProgress(item) {
     percentage = 100;
   }
 
+  const isBuildup = item.status === 'downloading' && item.phase === 'buildup';
+  const buildupPct = Math.min(100, Math.max(0, Math.round(item.buildupPercent || 0)));
+
   const fill = card.querySelector('.progress-fill');
   if (fill) {
-    fill.style.width = percentage + '%';
+    if (isBuildup) {
+      fill.style.width = buildupPct + '%';
+      fill.classList.add('buildup');
+    } else {
+      fill.style.width = percentage + '%';
+      fill.classList.remove('buildup');
+    }
   }
 
   const pctText = card.querySelector('.metric-percentage');
   if (pctText) {
-    pctText.textContent = percentage + '%';
+    pctText.innerHTML = isBuildup
+      ? `<strong>Buildup ${buildupPct}%</strong>`
+      : `<strong>${percentage}%</strong>`;
+  }
+
+  let buildupEl = card.querySelector('.metric-buildup');
+  if (isBuildup) {
+    if (!buildupEl) {
+      const metricsInfo = card.querySelector('.metrics-info');
+      if (metricsInfo) {
+        buildupEl = document.createElement('span');
+        buildupEl.className = 'metric-item metric-buildup';
+        metricsInfo.appendChild(buildupEl);
+      }
+    }
+    if (buildupEl) {
+      buildupEl.textContent = item.buildupLabel || `Buildup ${buildupPct}%`;
+    }
+  } else if (buildupEl) {
+    buildupEl.remove();
   }
 
   const sizeText = card.querySelector('.metric-size');
@@ -314,6 +342,10 @@ function createCardElement(item) {
     `;
   }
 
+  const isBuildup = item.status === 'downloading' && item.phase === 'buildup';
+  const buildupPct = Math.min(100, Math.max(0, Math.round(item.buildupPercent || 0)));
+  const barWidth = isBuildup ? buildupPct : percentage;
+
   card.innerHTML = `
     <div class="card-top">
       <div class="file-info">
@@ -322,6 +354,17 @@ function createCardElement(item) {
         <div class="file-text">
           <div class="file-name" title="${item.filename}">${item.filename}</div>
           <span class="file-url" title="${item.url}">${item.pageTitle || item.url}</span>
+          <div class="file-prop-tags">
+            ${item.resolution && item.resolution !== 'auto' ? `<span class="file-prop-tag quality">${/^\d+$/.test(item.resolution) ? item.resolution + 'p' : item.resolution}</span>` : ''}
+            ${(() => {
+      let host = item.sourceHost || '';
+      if (!host) {
+        try { host = new URL(item.url).hostname.replace(/^www\./i, ''); } catch (e) { }
+      }
+      return host ? `<span class="file-prop-tag host" title="${host}">${host}</span>` : '';
+    })()}
+            ${item.tagName ? `<span class="file-prop-tag">${item.tagName}</span>` : ''}
+          </div>
         </div>
       </div>
       <div class="status-pill ${item.status}">
@@ -331,13 +374,14 @@ function createCardElement(item) {
 
     <div class="progress-container">
       <div class="progress-track">
-        <div class="progress-fill ${item.status}" style="width: ${percentage}%"></div>
+        <div class="progress-fill ${item.status} ${isBuildup ? 'buildup' : ''}" style="width: ${barWidth}%"></div>
       </div>
     </div>
 
     <div class="card-bottom">
       <div class="metrics-info">
-        <span class="metric-item metric-percentage"><strong>${percentage}%</strong></span>
+        <span class="metric-item metric-percentage"><strong>${isBuildup ? `Buildup ${buildupPct}%` : `${percentage}%`}</strong></span>
+        ${isBuildup ? `<span class="metric-item metric-buildup">${item.buildupLabel || `Buildup ${buildupPct}%`}</span>` : ''}
         <span class="metric-item metric-size">
           ${isM3U8 ? `${item.downloadedSegments || 0} / ${item.totalSegments || '?'} segmen` : `${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}`}
         </span>
@@ -351,6 +395,9 @@ function createCardElement(item) {
       <div class="action-buttons">
         ${controlBtn}
         ${fileBtns}
+        <button class="btn-icon" title="Info Properties File" onclick="showFileProperties('${item.id}')">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+        </button>
         <button class="btn-icon" title="Buka Folder di Explorer" onclick="openFolder('${item.id}')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
         </button>
@@ -577,6 +624,75 @@ filterButtons.forEach(btn => {
 searchInput.addEventListener('input', (e) => {
   searchQuery = e.target.value.trim();
   render();
+});
+
+// File Properties Modal
+const propertiesModal = document.getElementById('propertiesModal');
+const propsModalBody = document.getElementById('propsModalBody');
+const btnClosePropsModal = document.getElementById('btnClosePropsModal');
+const btnOkPropsModal = document.getElementById('btnOkPropsModal');
+const btnCopyPropsUrl = document.getElementById('btnCopyPropsUrl');
+let currentPropsUrl = '';
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showFileProperties(id) {
+  const item = downloads.find(d => d.id === id);
+  if (!item) return;
+
+  let host = item.sourceHost || '';
+  if (!host) {
+    try { host = new URL(item.url).hostname.replace(/^www\./i, ''); } catch (e) { }
+  }
+
+  const sizeInfo = item.totalBytes > 0
+    ? `${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}`
+    : formatBytes(item.downloadedBytes);
+  const resText = item.resolution && item.resolution !== 'auto'
+    ? (/^\d+$/.test(item.resolution) ? `${item.resolution}p` : item.resolution)
+    : 'Auto (Terbaik)';
+  const createdStr = item.createdAt ? new Date(item.createdAt).toLocaleString('id-ID') : '-';
+  const updatedStr = item.updatedAt ? new Date(item.updatedAt).toLocaleString('id-ID') : '-';
+
+  const rows = [
+    ['Nama File', item.filename || '-'],
+    ['Status', `${formatStatusText(item.status)}${item.error ? ` (${item.error})` : ''}`],
+    ['Format & Resolusi', `${(item.format || 'mp4').toUpperCase()} • ${resText}`],
+    ['Ukuran', sizeInfo || '0 B'],
+    ['Tag Properti', item.tagName || '-'],
+    ['Host Sumber', host || '-'],
+    ['Judul Halaman', item.pageTitle || '-'],
+    ['Halaman Asal', item.pageUrl || '-'],
+    ['Referer', (item.headers && item.headers.Referer) || '-'],
+    ['Lokasi di Disk', item.filePath || '-'],
+    ['URL Stream / Video', item.url || '-'],
+    ['Dibuat / Diperbarui', `${createdStr}  |  ${updatedStr}`]
+  ];
+
+  propsModalBody.innerHTML = rows.map(([label, val]) => `
+    <div class="prop-row">
+      <span class="prop-row-label">${escapeHtml(label)}</span>
+      <span class="prop-row-value">${escapeHtml(val)}</span>
+    </div>
+  `).join('');
+
+  currentPropsUrl = item.url || '';
+  propertiesModal.classList.add('active');
+}
+
+btnClosePropsModal.addEventListener('click', () => propertiesModal.classList.remove('active'));
+btnOkPropsModal.addEventListener('click', () => propertiesModal.classList.remove('active'));
+btnCopyPropsUrl.addEventListener('click', () => {
+  if (currentPropsUrl) {
+    navigator.clipboard.writeText(currentPropsUrl);
+    showToast('URL video berhasil disalin', 'success');
+  }
 });
 
 // Toast notification

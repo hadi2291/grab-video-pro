@@ -1,6 +1,30 @@
 // GrabVideo - Service Worker Background Sniffer
 const tabMedia = new Map(); // tabId -> Array of media items
 
+const storageReady = (async () => {
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const data = await chrome.storage.session.get('tabMedia');
+      if (data && data.tabMedia && typeof data.tabMedia === 'object') {
+        for (const [k, v] of Object.entries(data.tabMedia)) {
+          const id = parseInt(k, 10);
+          if (!Number.isNaN(id) && Array.isArray(v)) {
+            tabMedia.set(id, v);
+          }
+        }
+      }
+    }
+  } catch (e) {}
+})();
+
+function persistTabMedia() {
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      chrome.storage.session.set({ tabMedia: Object.fromEntries(tabMedia) }).catch(() => {});
+    }
+  } catch (e) {}
+}
+
 function isYoutubeUrl(urlStr) {
   if (!urlStr) return false;
   try {
@@ -62,21 +86,26 @@ chrome.webRequest.onResponseStarted.addListener(
       }
     } catch (e) {}
 
-    const contentType = getHeader(details.responseHeaders, 'content-type') || '';
+    const contentType = (getHeader(details.responseHeaders, 'content-type') || '').toLowerCase();
     const contentLength = parseInt(getHeader(details.responseHeaders, 'content-length') || '0', 10);
     const contentDisposition = getHeader(details.responseHeaders, 'content-disposition') || '';
 
     let ext = getExtension(url);
     const isVideoMime = contentType.includes('video/') ||
       contentType.includes('application/vnd.apple.mpegurl') ||
-      contentType.includes('application/x-mpegurl');
+      contentType.includes('application/x-mpegurl') ||
+      contentType.includes('application/dash+xml');
     const isAudioMime = contentType.includes('audio/');
+    const isMediaRequest = details.type === 'media';
+    const isLargeOctetStream = (contentType.includes('application/octet-stream') || contentType.includes('binary/octet-stream')) &&
+      contentLength >= 512 * 1024;
+    const isM3u8LikeUrl = /m3u8|\/master\.txt|\/playlist\.txt/i.test(url);
 
-    if (isVideoMime) {
+    if (isVideoMime || isM3u8LikeUrl) {
       if (!ext) {
         if (contentType.includes('mp4')) ext = 'mp4';
         else if (contentType.includes('webm')) ext = 'webm';
-        else if (contentType.includes('mpegurl')) ext = 'm3u8';
+        else if (contentType.includes('mpegurl') || isM3u8LikeUrl) ext = 'm3u8';
         else ext = 'mp4';
       }
     } else if (isAudioMime) {
@@ -85,9 +114,11 @@ chrome.webRequest.onResponseStarted.addListener(
         else if (contentType.includes('mp4') || contentType.includes('m4a')) ext = 'm4a';
         else ext = 'mp3';
       }
+    } else if (isMediaRequest || isLargeOctetStream) {
+      if (!ext) ext = 'mp4';
     }
 
-    if (!ext && !isVideoMime && !isAudioMime) {
+    if (!ext && !isVideoMime && !isAudioMime && !isMediaRequest && !isLargeOctetStream && !isM3u8LikeUrl) {
       return;
     }
 
@@ -127,6 +158,7 @@ chrome.webRequest.onResponseStarted.addListener(
         format: mediaExt.toUpperCase(),
         size: contentLength,
         contentType,
+        referer: details.initiator || details.documentUrl || (tab && tab.url) || '',
         source: 'network',
         timestamp: Date.now()
       });
@@ -136,6 +168,17 @@ chrome.webRequest.onResponseStarted.addListener(
   ['responseHeaders']
 );
 
+function getTwimgVideoKey(urlStr) {
+  if (!urlStr || !urlStr.includes('video.twimg.com')) return null;
+  const m = urlStr.match(/\/((?:amplify_video|ext_tw_video)\/\d+)\//i);
+  return m ? m[1] : null;
+}
+
+function isTwimgSubPlaylist(urlStr) {
+  if (!urlStr || !urlStr.includes('video.twimg.com')) return false;
+  return /\/pl\/(?:mp4a|avc1|hevc|vp9)\//i.test(urlStr);
+}
+
 function addMediaItem(tabId, item) {
   let list = tabMedia.get(tabId);
   if (!list) {
@@ -143,24 +186,49 @@ function addMediaItem(tabId, item) {
     tabMedia.set(tabId, list);
   }
 
+  // On X/Twitter, skip audio-only (mp4a) & video-only (avc1) sub-playlists when the Master Playlist for the same video is present
+  if (isTwimgSubPlaylist(item.url)) {
+    const key = getTwimgVideoKey(item.url);
+    const master = key && list.find(m => getTwimgVideoKey(m.url) === key && !isTwimgSubPlaylist(m.url));
+    if (master) {
+      master.timestamp = Date.now();
+      persistTabMedia();
+      return;
+    }
+    item.isSubPlaylist = true;
+    item.isAudioOnly = /\/pl\/mp4a\//i.test(item.url);
+  } else {
+    // If Master Playlist arrives after a sub-playlist, replace the sub-playlists for the same video
+    const key = getTwimgVideoKey(item.url);
+    if (key) {
+      list = list.filter(m => !(getTwimgVideoKey(m.url) === key && isTwimgSubPlaylist(m.url)));
+      tabMedia.set(tabId, list);
+    }
+  }
+
   // If item is a platform item (YouTube, Bilibili, TikTok), put at top
   if (item.isPlatform || item.isYoutube) {
     list = list.filter(m => !m.isPlatform && !m.isYoutube);
     list.unshift(item);
     tabMedia.set(tabId, list);
+    persistTabMedia();
     updateBadge(tabId);
     return;
   }
 
-  // Avoid duplicates
+  // Avoid duplicates (refresh timestamp so most recently played/buffered stream is prioritized)
   const existing = list.find(m => m.url === item.url);
   if (existing) {
     if (item.size && !existing.size) existing.size = item.size;
+    existing.timestamp = Date.now();
+    persistTabMedia();
     return;
   }
 
   list.push(item);
+  persistTabMedia();
   updateBadge(tabId);
+  chrome.runtime.sendMessage({ type: 'MEDIA_UPDATED', tabId }).catch(() => {});
 }
 
 function updateBadge(tabId) {
@@ -178,6 +246,7 @@ function updateBadge(tabId) {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === 'loading') {
     tabMedia.delete(tabId);
+    persistTabMedia();
     updateBadge(tabId);
   } else if (changeInfo.title && tab && !isYoutubeUrl(tab.url)) {
     const list = tabMedia.get(tabId);
@@ -192,12 +261,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
           }
         }
       }
+      persistTabMedia();
     }
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMedia.delete(tabId);
+  persistTabMedia();
 });
 
 // Messages from content script or popup
@@ -231,13 +302,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'GET_MEDIA_FOR_TAB') {
-    const list = tabMedia.get(message.tabId) || [];
-    sendResponse({ items: list });
+    storageReady.then(() => {
+      const list = tabMedia.get(message.tabId) || [];
+      sendResponse({ items: list });
+    });
     return true;
   }
 
   if (message.type === 'CLEAR_TAB_MEDIA') {
     tabMedia.delete(message.tabId);
+    persistTabMedia();
     updateBadge(message.tabId);
     sendResponse({ success: true });
     return true;
@@ -249,12 +323,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     const isYoutube = isYoutubeUrl(sender.tab.url) || isYoutubeUrl(targetItem.url);
 
-    // If video was blob: on generic site, pick best sniffed network stream
+    // If video was blob: on generic site, pick most recently sniffed network stream (prefer Master M3U8 over sub-playlists)
     if (!targetItem.url) {
       const list = tabMedia.get(tabId) || [];
       if (list.length > 0) {
-        const best = list.find(m => m.format === 'M3U8') ||
-                     list.slice().sort((a, b) => (b.size || 0) - (a.size || 0))[0];
+        const sortedByRecent = list.slice().sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+        const best = sortedByRecent.find(m => m.format === 'M3U8' && !m.isSubPlaylist && !isTwimgSubPlaylist(m.url)) ||
+                     sortedByRecent.find(m => m.format === 'M3U8' && !m.isAudioOnly) ||
+                     sortedByRecent.find(m => m.format === 'M3U8') ||
+                     sortedByRecent.find(m => (m.size || 0) > 0) ||
+                     sortedByRecent[0];
         if (best) {
           const fmt = (targetItem.format || best.format || 'mp4').toLowerCase();
           const titleFilename = !isYoutube ? sanitizeTitleFilename(sender.tab.title, fmt === 'm3u8' ? 'mp4' : fmt) : null;
@@ -263,7 +341,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             filename: titleFilename || targetItem.filename || best.filename,
             format: fmt,
             resolution: targetItem.resolution || 'auto',
-            pageTitle: sender.tab.title || targetItem.pageTitle || best.filename
+            pageTitle: sender.tab.title || targetItem.pageTitle || best.filename,
+            referer: best.referer || sender.url || sender.tab.url || ''
           };
         }
       }
@@ -280,6 +359,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
     }
 
+    const isIframe = sender.frameId && sender.frameId > 0;
+    const resolvedPageTitle = (isIframe ? sender.tab.title : (targetItem.pageTitle || sender.tab.title)) || '';
+
     fetch('http://127.0.0.1:54321/api/downloads', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -288,10 +370,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         filename: targetItem.filename || `${sender.tab.title || 'video'}.mp4`,
         format: targetItem.format || null,
         resolution: targetItem.resolution || 'auto',
-        pageTitle: targetItem.pageTitle || sender.tab.title || '',
+        pageTitle: resolvedPageTitle,
         pageUrl: sender.tab.url || '',
         headers: {
-          'Referer': sender.tab.url || ''
+          'Referer': targetItem.referer || sender.url || sender.tab.url || '',
+          'User-Agent': navigator.userAgent
         }
       })
     })

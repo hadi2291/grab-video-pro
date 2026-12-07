@@ -43,8 +43,8 @@
       };
     }
 
-    // 2. Bilibili.tv
-    if (host.includes('bilibili.tv') && path.includes('/play/')) {
+    // 2. Bilibili.tv (/play/ or /video/)
+    if (host.includes('bilibili.tv') && (path.includes('/play/') || path.includes('/video/'))) {
       const title = getCleanPageTitle() || 'bilibili_anime';
 
       let targetUrl = currentUrl;
@@ -324,7 +324,10 @@
         type: 'TRIGGER_INLINE_DOWNLOAD',
         item: payloadItem
       }, (resp) => {
-        if (resp && resp.ok) {
+        if (chrome.runtime.lastError) {
+          targetBtn.classList.add('error');
+          targetLabel.textContent = 'Refresh tab!';
+        } else if (resp && resp.ok) {
           targetBtn.classList.add('success');
           targetLabel.textContent = 'Terkirim!';
         } else {

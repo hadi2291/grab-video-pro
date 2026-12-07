@@ -106,7 +106,10 @@ class DownloadManager {
             '--js-runtimes', `node:${process.execPath}`,
             targetUrl
           ];
-          const proc = spawn(this.ytDlpPath, args, { windowsHide: true });
+          const proc = spawn(this.ytDlpPath, args, {
+      windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
+    });
           let out = '';
           const timer = setTimeout(() => {
             try { proc.kill('SIGKILL'); } catch (e) {}
@@ -221,7 +224,7 @@ class DownloadManager {
       const pathname = u.pathname.toLowerCase();
 
       // Direct CDN fragments should not be routed to yt-dlp directly unless pageUrl is a specific social video post
-      if (pathname.includes('/video/tos/') || host.includes('googlevideo.com') || host.includes('fbcdn.net')) {
+      if (pathname.includes('/video/tos/') || host.includes('googlevideo.com') || host.includes('fbcdn.net') || host.includes('bilivideo.com') || pathname.endsWith('.m4s')) {
         if (item.pageUrl && this.isSocialPageUrl(item.pageUrl)) {
           return true;
         }
@@ -274,7 +277,7 @@ class DownloadManager {
         return /\/status\/\d+/i.test(pathname);
       }
       if (host.includes('bilibili.tv')) {
-        return /\/play\/\d+/i.test(pathname);
+        return /\/(?:play|video)\/\d+/i.test(pathname);
       }
       if (host.includes('facebook.com')) {
         return /^\/(?:watch|reel\/|share\/[vr]\/)/.test(pathname) || /\/videos\/\d+/i.test(pathname);
@@ -356,8 +359,21 @@ class DownloadManager {
     const hasFFmpeg = fs.existsSync(path.join(this.binDir, 'ffmpeg.exe'));
     const isYoutube = this.isYoutubeUrl(item.url) || this.isYoutubeUrl(item.pageUrl);
     const usePageTitleTemplate = !isYoutube && (forceDirectUrl || Boolean(item.hasPageTitle));
-    const rawBase = path.basename(item.filePath || item.filename || 'video', path.extname(item.filePath || item.filename || 'video'));
-    const safeBase = this.sanitizeFilename(rawBase).replace(/%/g, '_').slice(0, 140).trim() || 'video';
+    const rawBase = path.basename(item.filePath || item.filename || 'video', path.extname(item.filePath || item.filename || 'video'))
+      .replace(/\.(mp4|webm|mkv|m3u8|ts|mp3|m4a|aac|flv|avi|mov|ogg|wav)+$/i, '');
+    let safeBase = this.sanitizeFilename(rawBase).replace(/%/g, '_').slice(0, 140).trim() || 'video';
+    const expectedExt = item.format === 'mp3' ? 'mp3' : 'mp4';
+    if (usePageTitleTemplate) {
+      let candidateBase = safeBase;
+      let suffix = 2;
+      while (fs.existsSync(path.join(this.downloadDir, `${candidateBase}.${expectedExt}`))) {
+        candidateBase = `${safeBase} (${suffix})`;
+        suffix++;
+      }
+      safeBase = candidateBase;
+      item.filename = `${safeBase}.${expectedExt}`;
+      item.filePath = path.join(this.downloadDir, item.filename);
+    }
     const outTemplate = usePageTitleTemplate
       ? path.join(this.downloadDir, `${safeBase}.%(ext)s`)
       : path.join(this.downloadDir, '%(title)s.%(ext)s');
@@ -404,7 +420,8 @@ class DownloadManager {
       }
     }
 
-    const targetUrl = (!forceDirectUrl && item.pageUrl && this.isSocialPageUrl(item.pageUrl))
+    const isTwimgSub = /video\.twimg\.com\/.*\/pl\/(?:mp4a|avc1|hevc|vp9)\//i.test(item.url);
+    const targetUrl = ((!forceDirectUrl || isTwimgSub) && item.pageUrl && this.isSocialPageUrl(item.pageUrl))
       ? item.pageUrl
       : item.url;
 
@@ -420,7 +437,10 @@ class DownloadManager {
 
     logger.info('YT-DLP CMD', `yt-dlp.exe ${args.join(' ')}`);
 
-    const proc = spawn(this.ytDlpPath, args, { windowsHide: true });
+    const proc = spawn(this.ytDlpPath, args, {
+      windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
+    });
     this.activeJobs.set(item.id, { abortFn, item, process: proc });
 
     let finalFilePath = item.filePath;
@@ -438,16 +458,22 @@ class DownloadManager {
           logger.debug('YT-DLP OUT', line.trim());
         }
 
-        // Check destination file name
+        // Check destination file name (only accept if file actually exists or isn't mangled by console encoding)
         const destMatch = line.match(/Destination:\s*(.+)$/i) || line.match(/Merging formats into "(.+)"/i) || line.match(/\[download\]\s*(.+?)\s+has already been downloaded/i);
         if (destMatch) {
-          finalFilePath = destMatch[1].trim();
-          item.filePath = finalFilePath;
-          item.filename = path.basename(finalFilePath);
+          const candidatePath = destMatch[1].trim();
+          if (fs.existsSync(candidatePath) || !usePageTitleTemplate) {
+            finalFilePath = candidatePath;
+            item.filePath = finalFilePath;
+            item.filename = path.basename(finalFilePath);
+          }
         }
 
         // Parse progress line: [download]  45.2% of 15.00MiB at 3.20MiB/s ETA 00:03
         if (line.includes('[download]') && line.includes('%')) {
+          item.phase = 'downloading';
+          item.buildupPercent = 0;
+          item.buildupLabel = '';
           const pctMatch = line.match(/(\d+(?:\.\d+)?)%/);
           if (pctMatch) {
             const pct = parseFloat(pctMatch[1]);
@@ -469,6 +495,36 @@ class DownloadManager {
             item.eta = this.parseEtaToSeconds(etaMatch[1]);
           }
 
+          this.notifyProgress(item);
+        } else if (line.includes('[Merger]')) {
+          item.phase = 'buildup';
+          item.buildupPercent = Math.max(item.buildupPercent || 0, 25);
+          item.buildupLabel = 'Buildup: Menggabungkan Video & Audio...';
+          item.speed = 0;
+          this.notifyProgress(item);
+        } else if (line.includes('[ExtractAudio]')) {
+          item.phase = 'buildup';
+          item.buildupPercent = Math.max(item.buildupPercent || 0, 40);
+          item.buildupLabel = 'Buildup: Konversi Audio MP3...';
+          item.speed = 0;
+          this.notifyProgress(item);
+        } else if (line.includes('[EmbedSubtitle]') || line.includes('[Metadata]')) {
+          item.phase = 'buildup';
+          item.buildupPercent = Math.max(item.buildupPercent || 0, 70);
+          item.buildupLabel = 'Buildup: Menyematkan Subtitle/Metadata...';
+          item.speed = 0;
+          this.notifyProgress(item);
+        } else if (line.includes('[Fixup')) {
+          item.phase = 'buildup';
+          item.buildupPercent = Math.max(item.buildupPercent || 0, 80);
+          item.buildupLabel = 'Buildup: Finalisasi Kontainer MP4...';
+          item.speed = 0;
+          this.notifyProgress(item);
+        } else if (line.includes('Deleting original file')) {
+          item.phase = 'buildup';
+          item.buildupPercent = 95;
+          item.buildupLabel = 'Buildup: Membersihkan File Sementara...';
+          item.speed = 0;
           this.notifyProgress(item);
         }
       }
@@ -492,6 +548,9 @@ class DownloadManager {
       if (code === 0) {
         logger.ok('YT-DLP DONE', `Berhasil diunduh: ${item.filename}`);
         item.status = 'completed';
+        item.phase = 'completed';
+        item.buildupPercent = 100;
+        item.buildupLabel = 'Selesai';
         item.downloadedBytes = 100;
         item.totalBytes = 100;
         item.speed = 0;
@@ -622,7 +681,10 @@ class DownloadManager {
             });
             this.activeJobs.delete(item.id);
             item.status = 'error';
-            item.error = `HTTP ${res.statusCode} (${res.statusMessage || 'Akses ditolak / link kedaluwarsa'})`;
+            const isGoogleSorry = res.statusCode === 403 && /google\.com\/sorry|automated queries/i.test(errBody);
+            item.error = isGoogleSorry
+              ? 'HTTP 403: Diblokir proteksi anti-bot Google. Gunakan tombol "⬇️ Browser" di ekstensi untuk video ini.'
+              : `HTTP ${res.statusCode} (${res.statusMessage || 'Akses ditolak / link kedaluwarsa'})`;
             item.speed = 0;
             this.notifyStatus(item);
           });
@@ -896,10 +958,21 @@ class DownloadManager {
 
       if (hasFFmpeg && fs.existsSync(tempTsPath)) {
         logger.info('M3U8 CONVERT', `Mengonversi stream TS ke MP4 menggunakan FFmpeg...`);
-        const converted = await this.convertTsToMp4(ffmpegPath, tempTsPath, finalFilePath);
+        item.phase = 'buildup';
+        item.buildupPercent = 0;
+        item.buildupLabel = 'Buildup: Remux TS ke MP4...';
+        item.speed = 0;
+        this.notifyProgress(item);
+
+        const converted = await this.convertTsToMp4(ffmpegPath, tempTsPath, finalFilePath, (pct) => {
+          item.buildupPercent = pct;
+          item.buildupLabel = `Buildup: Remux TS ke MP4 (${pct}%)`;
+          this.notifyProgress(item);
+        });
         if (converted) {
           try { fs.unlinkSync(tempTsPath); } catch (e) {}
           item.format = 'mp4';
+          item.buildupPercent = 100;
           logger.ok('M3U8 DONE', `Konversi selesai! File MP4 siap diputar: ${item.filename}`);
         } else {
           // Fallback: keep TS file if remux failed
@@ -931,7 +1004,35 @@ class DownloadManager {
     }
   }
 
-  convertTsToMp4(ffmpegPath, tsPath, mp4Path) {
+  parseFfmpegTimeToMs(timeStr) {
+    const m = timeStr.match(/(\d+):(\d+):(\d+(?:\.\d+)?)/);
+    if (!m) return 0;
+    return ((parseInt(m[1], 10) * 3600) + (parseInt(m[2], 10) * 60) + parseFloat(m[3])) * 1000;
+  }
+
+  attachFfmpegProgress(proc, onProgress) {
+    if (!onProgress || !proc.stderr) return;
+    let totalMs = 0;
+    let lastPct = -1;
+    proc.stderr.on('data', (chunk) => {
+      const text = chunk.toString();
+      const durMatch = text.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/);
+      if (durMatch) {
+        totalMs = this.parseFfmpegTimeToMs(durMatch[1]);
+      }
+      const timeMatch = text.match(/time=(\d+:\d+:\d+(?:\.\d+)?)/);
+      if (timeMatch && totalMs > 0) {
+        const curMs = this.parseFfmpegTimeToMs(timeMatch[1]);
+        const pct = Math.min(99, Math.max(0, Math.round((curMs / totalMs) * 100)));
+        if (pct !== lastPct) {
+          lastPct = pct;
+          onProgress(pct);
+        }
+      }
+    });
+  }
+
+  convertTsToMp4(ffmpegPath, tsPath, mp4Path, onProgress = null) {
     return new Promise((resolve) => {
       // Fast lossless remux (-c copy -bsf:a aac_adtstoasc)
       const proc = spawn(ffmpegPath, [
@@ -942,8 +1043,11 @@ class DownloadManager {
         mp4Path
       ], { windowsHide: true });
 
+      this.attachFfmpegProgress(proc, onProgress);
+
       proc.on('close', (code) => {
         if (code === 0 && fs.existsSync(mp4Path)) {
+          if (onProgress) onProgress(100);
           return resolve(true);
         }
 
@@ -958,7 +1062,10 @@ class DownloadManager {
           mp4Path
         ], { windowsHide: true });
 
+        this.attachFfmpegProgress(proc2, onProgress);
+
         proc2.on('close', (code2) => {
+          if (code2 === 0 && fs.existsSync(mp4Path) && onProgress) onProgress(100);
           resolve(code2 === 0 && fs.existsSync(mp4Path));
         });
         proc2.on('error', () => resolve(false));
