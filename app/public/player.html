@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GrabVideo Player Popup</title>
+  <link rel="stylesheet" href="player.css">
+</head>
+<body>
+  <div class="player-shell" id="playerShell">
+    <!-- Top Control Bar -->
+    <header class="player-header">
+      <div class="player-title-wrap">
+        <span class="player-badge">PLAYER POPUP</span>
+        <h1 class="player-title" id="videoTitle">Memuat Video...</h1>
+      </div>
+
+      <div class="player-toolbar">
+        <div class="sub-control" title="Pilih Subtitle (Default: Indonesia)">
+          <label for="selectSubtitle">Sub:</label>
+          <select id="selectSubtitle">
+            <option value="off">Mencari Subtitle...</option>
+          </select>
+        </div>
+
+        <select id="selectSubSize" class="sub-size-select" title="Ukuran Subtitle">
+          <option value="small">Kecil</option>
+          <option value="medium" selected>Sedang</option>
+          <option value="large">Besar</option>
+        </select>
+
+        <label class="btn-tool" for="inputLocalSub" title="Muat file subtitle .srt atau .vtt dari komputer">
+          + SRT/VTT
+          <input type="file" id="inputLocalSub" accept=".srt,.vtt" hidden>
+        </label>
+
+        <button class="btn-tool btn-pip" id="btnPip" title="Floating Always-on-Top (tetap tampil saat browser di-minimize)">
+          📌 Always on Top (PiP)
+        </button>
+      </div>
+    </header>
+
+    <!-- Video Stage -->
+    <main class="video-stage" id="videoStage">
+      <video id="videoEl" controls autoplay playsinline crossorigin="anonymous"></video>
+      <div class="subtitle-overlay size-medium" id="subtitleOverlay" aria-live="polite"></div>
+    </main>
+
+    <!-- Status Footer -->
+    <footer class="player-footer">
+      <span id="subStatusText">Menyiapkan subtitle Indonesia...</span>
+      <span class="hint-text">Tip: Klik <b>Always on Top (PiP)</b> atau biarkan jendela popup ini terbuka agar tetap memutar saat browser utama di-minimize.</span>
+    </footer>
+  </div>
+
+  <script src="player.js"></script>
+</body>
+</html>

@@ -332,11 +332,14 @@ function createCardElement(item) {
     `;
   }
 
-  // Open file button if completed
+  // Open file & Player Popup buttons if completed
   let fileBtns = '';
   if (item.status === 'completed') {
     fileBtns = `
-      <button class="btn-icon" title="Buka Video" onclick="openFile('${item.id}')">
+      <button class="btn-icon play" title="Putar di Player Popup (Subtitle Indonesia & Always-on-Top)" onclick="openPlayerPopup('${item.id}')">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="14" rx="2"></rect><polygon points="10 8 15 11 10 14 10 8" fill="currentColor"></polygon><line x1="8" y1="21" x2="16" y2="21"></line></svg>
+      </button>
+      <button class="btn-icon" title="Buka di Pemutar Windows" onclick="openFile('${item.id}')">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
       </button>
     `;
@@ -694,6 +697,18 @@ btnCopyPropsUrl.addEventListener('click', () => {
     showToast('URL video berhasil disalin', 'success');
   }
 });
+
+function openPlayerPopup(id) {
+  const url = `/player.html?id=${encodeURIComponent(id)}`;
+  const win = window.open(
+    url,
+    `GrabVideoPlayer_${id}`,
+    'popup=yes,width=920,height=580,resizable=yes,scrollbars=no'
+  );
+  if (!win) {
+    showToast('Popup diblokir browser. Izinkan pop-up untuk aplikasi ini.', 'error');
+  }
+}
 
 // Toast notification
 function showToast(message, type = 'info') {

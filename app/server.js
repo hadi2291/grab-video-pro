@@ -2,7 +2,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { exec } = require('child_process');
+const { exec, spawn } = require('child_process');
 const storage = require('./storage');
 const DownloadManager = require('./downloader');
 const logger = require('./logger');
@@ -372,6 +372,121 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { success: true, deletedCount: removedIds.length, ids: removedIds });
   }
 
+  // API: Stream video file with HTTP Range support for Player Popup
+  const streamMatch = pathname.match(/^\/api\/downloads\/([^/]+)\/stream$/);
+  if (streamMatch && req.method === 'GET') {
+    const item = storage.getById(streamMatch[1]);
+    if (!item || !item.filePath || !fs.existsSync(item.filePath)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('File video tidak ditemukan.');
+    }
+
+    const filePath = item.filePath;
+    const stat = fs.statSync(filePath);
+    const fileSize = stat.size;
+    const ext = path.extname(filePath).toLowerCase();
+    const mediaMimeMap = {
+      '.mp4': 'video/mp4',
+      '.webm': 'video/webm',
+      '.mkv': 'video/x-matroska',
+      '.mov': 'video/quicktime',
+      '.ts': 'video/mp2t',
+      '.mp3': 'audio/mpeg',
+      '.m4a': 'audio/mp4',
+      '.ogg': 'audio/ogg',
+      '.wav': 'audio/wav'
+    };
+    const contentType = mediaMimeMap[ext] || 'video/mp4';
+    const range = req.headers.range;
+
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      const start = parseInt(parts[0], 10);
+      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      if (isNaN(start) || start >= fileSize || end >= fileSize || start > end) {
+        res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+        return res.end();
+      }
+      const chunkSize = (end - start) + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': contentType,
+        'Access-Control-Allow-Origin': '*'
+      });
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+    } else {
+      res.writeHead(200, {
+        'Content-Length': fileSize,
+        'Accept-Ranges': 'bytes',
+        'Content-Type': contentType,
+        'Access-Control-Allow-Origin': '*'
+      });
+      fs.createReadStream(filePath).pipe(res);
+    }
+    return;
+  }
+
+  // API: Inspect embedded & sidecar subtitles (auto-detect Indonesian default)
+  const subsListMatch = pathname.match(/^\/api\/downloads\/([^/]+)\/subtitles$/);
+  if (subsListMatch && req.method === 'GET') {
+    const item = storage.getById(subsListMatch[1]);
+    if (!item || !item.filePath || !fs.existsSync(item.filePath)) {
+      return sendJson(res, 404, { error: 'File tidak ditemukan.', tracks: [] });
+    }
+
+    const tracks = await collectSubtitleTracks(item.filePath);
+    const indoTrack = tracks.find(t => t.isIndonesian);
+    return sendJson(res, 200, {
+      tracks,
+      defaultTrackKey: indoTrack ? indoTrack.key : (tracks[0] ? tracks[0].key : null)
+    });
+  }
+
+  // API: Serve subtitle track as WebVTT
+  const subVttMatch = pathname.match(/^\/api\/downloads\/([^/]+)\/subtitles\/([^/]+)\.vtt$/);
+  if (subVttMatch && req.method === 'GET') {
+    const item = storage.getById(subVttMatch[1]);
+    const trackKey = decodeURIComponent(subVttMatch[2]);
+    if (!item || !item.filePath || !fs.existsSync(item.filePath)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('Not found');
+    }
+
+    const tracks = await collectSubtitleTracks(item.filePath);
+    const track = tracks.find(t => t.key === trackKey);
+    if (!track) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('Subtitle track not found');
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/vtt; charset=utf-8',
+      'Access-Control-Allow-Origin': '*'
+    });
+
+    if (track.type === 'sidecar' && track.ext === '.vtt') {
+      return fs.createReadStream(track.sidecarPath).pipe(res);
+    }
+
+    const ffmpegPath = path.join(__dirname, 'bin', 'ffmpeg.exe');
+    if (!fs.existsSync(ffmpegPath)) {
+      return res.end('WEBVTT\n\n');
+    }
+
+    const ffArgs = track.type === 'sidecar'
+      ? ['-y', '-i', track.sidecarPath, '-f', 'webvtt', 'pipe:1']
+      : ['-y', '-i', item.filePath, '-map', `0:s:${track.streamOrder}`, '-f', 'webvtt', 'pipe:1'];
+
+    const proc = spawn(ffmpegPath, ffArgs, { windowsHide: true });
+    proc.stdout.pipe(res);
+    proc.on('error', () => {
+      if (!res.writableEnded) res.end('WEBVTT\n\n');
+    });
+    return;
+  }
+
   // API: Delete download
   const deleteMatch = pathname.match(/^\/api\/downloads\/([^/]+)$/);
   if (deleteMatch && req.method === 'DELETE') {
@@ -397,6 +512,91 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404, { 'Content-Type': 'text/plain' });
   res.end('Not Found');
 });
+
+function isIndonesianSub(lang = '', title = '') {
+  const l = String(lang).toLowerCase().trim();
+  const t = String(title).toLowerCase().trim();
+  return l === 'id' || l === 'ind' || l === 'in' || l.includes('indonesian') ||
+    t.includes('indonesia') || t.includes('indo') || t.includes('bahasa');
+}
+
+async function collectSubtitleTracks(videoPath) {
+  const tracks = [];
+  const ffprobePath = path.join(__dirname, 'bin', 'ffprobe.exe');
+
+  // 1. Probe embedded subtitle streams via ffprobe
+  if (fs.existsSync(ffprobePath)) {
+    const embedded = await new Promise((resolve) => {
+      const proc = spawn(ffprobePath, [
+        '-v', 'quiet',
+        '-print_format', 'json',
+        '-show_streams',
+        '-select_streams', 's',
+        videoPath
+      ], { windowsHide: true });
+
+      let out = '';
+      const timer = setTimeout(() => {
+        try { proc.kill('SIGKILL'); } catch (e) {}
+        resolve([]);
+      }, 6000);
+
+      proc.stdout.on('data', d => { out += d.toString(); });
+      proc.on('close', () => {
+        clearTimeout(timer);
+        try {
+          const parsed = JSON.parse(out);
+          resolve(Array.isArray(parsed.streams) ? parsed.streams : []);
+        } catch (e) {
+          resolve([]);
+        }
+      });
+      proc.on('error', () => { clearTimeout(timer); resolve([]); });
+    });
+
+    embedded.forEach((s, idx) => {
+      const tags = s.tags || {};
+      const lang = tags.language || 'und';
+      const title = tags.title || '';
+      const indo = isIndonesianSub(lang, title);
+      tracks.push({
+        key: `emb_${idx}`,
+        type: 'embedded',
+        streamOrder: idx,
+        lang: indo ? 'id' : lang,
+        label: title || (indo ? 'Indonesia (Embedded)' : `Track #${idx + 1} (${lang.toUpperCase()})`),
+        isIndonesian: indo
+      });
+    });
+  }
+
+  // 2. Scan sidecar .srt / .vtt files in same directory
+  try {
+    const dir = path.dirname(videoPath);
+    const baseName = path.basename(videoPath, path.extname(videoPath)).toLowerCase();
+    const files = fs.readdirSync(dir);
+    let sidecarIdx = 0;
+    for (const f of files) {
+      const ext = path.extname(f).toLowerCase();
+      if (ext !== '.srt' && ext !== '.vtt') continue;
+      const fLower = f.toLowerCase();
+      if (fLower.startsWith(baseName)) {
+        const indo = isIndonesianSub(fLower, fLower);
+        tracks.push({
+          key: `side_${sidecarIdx++}`,
+          type: 'sidecar',
+          ext,
+          sidecarPath: path.join(dir, f),
+          lang: indo ? 'id' : 'und',
+          label: indo ? `Indonesia (${f})` : f,
+          isIndonesian: indo
+        });
+      }
+    }
+  } catch (e) {}
+
+  return tracks;
+}
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log('==================================================================');
