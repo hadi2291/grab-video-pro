@@ -3,12 +3,18 @@
 
   const params = new URLSearchParams(window.location.search);
   const downloadId = params.get('id');
+  const streamUrlParam = params.get('url');
+  const streamReferer = params.get('referer') || '';
+  const streamTitle = params.get('title') || '';
 
   const videoEl = document.getElementById('videoEl');
   const videoStage = document.getElementById('videoStage');
   const videoTitle = document.getElementById('videoTitle');
+  const playerBadge = document.querySelector('.player-badge');
   const selectSubtitle = document.getElementById('selectSubtitle');
   const selectSubSize = document.getElementById('selectSubSize');
+  const qualityControl = document.getElementById('qualityControl');
+  const selectQuality = document.getElementById('selectQuality');
   const inputLocalSub = document.getElementById('inputLocalSub');
   const btnPip = document.getElementById('btnPip');
   const subtitleOverlay = document.getElementById('subtitleOverlay');
@@ -16,10 +22,19 @@
 
   let activeTextTrack = null;
   let pipWindowRef = null;
+  let hlsInstance = null;
+  let audioHlsInstance = null;
+  let syncedAudioEl = null;
+  let streamQualities = [];
+  let currentQualityIdx = -1;
+  let isAutoQuality = true;
+  let stallTimer = null;
+  let stallTimestamps = [];
+  let lastDowngradeAt = 0;
 
-  if (!downloadId) {
-    videoTitle.textContent = 'ID Video Tidak Valid';
-    subStatusText.textContent = 'Buka player dari tombol Putar di GrabVideo.';
+  if (!downloadId && !streamUrlParam) {
+    videoTitle.textContent = 'ID atau URL Video Tidak Valid';
+    subStatusText.textContent = 'Buka player dari tombol Putar atau Stream di GrabVideo.';
     return;
   }
 
@@ -39,7 +54,14 @@
     }
     const cues = activeTextTrack.activeCues;
     if (cues && cues.length > 0) {
-      const lines = Array.from(cues).map(c => c.text).join('\n');
+      const lines = Array.from(cues)
+        .map(c => (c.text || '').replace(/\{\\[^}]+\}/g, '').replace(/<[^>]+>/g, '').trim())
+        .filter(Boolean)
+        .join('\n');
+      if (!lines) {
+        subtitleOverlay.innerHTML = '';
+        return;
+      }
       const span = document.createElement('span');
       span.textContent = lines;
       subtitleOverlay.innerHTML = '';
@@ -67,22 +89,417 @@
     renderActiveCue();
   }
 
-  async function initPlayer() {
+  function isPlatformUrl(urlStr) {
     try {
-      const listRes = await fetch('/api/downloads');
-      if (listRes.ok) {
-        const items = await listRes.json();
-        const item = items.find(d => d.id === downloadId);
-        if (item) {
-          videoTitle.textContent = item.filename || item.pageTitle || 'GrabVideo Player';
-          document.title = `${videoTitle.textContent} - GrabVideo Player`;
-          setupMediaSession(videoTitle.textContent);
-        }
-      }
-    } catch (e) {}
+      const h = new URL(urlStr).hostname.toLowerCase();
+      return ['youtube.com', 'youtu.be', 'bilibili.tv', 'bilibili.com', 'tiktok.com', 'instagram.com', 'x.com', 'twitter.com', 'facebook.com', 'fb.watch'].some(p => h.includes(p));
+    } catch (e) {
+      return false;
+    }
+  }
 
-    videoEl.src = `/api/downloads/${encodeURIComponent(downloadId)}/stream`;
-    await loadSubtitles();
+  function setupSyncedAudio(audioProxyUrl, isAudioHls = false) {
+    if (audioHlsInstance) {
+      audioHlsInstance.destroy();
+      audioHlsInstance = null;
+    }
+
+    if (syncedAudioEl) {
+      syncedAudioEl.pause();
+      syncedAudioEl.src = '';
+    } else {
+      syncedAudioEl = document.createElement('audio');
+      syncedAudioEl.preload = 'auto';
+      document.body.appendChild(syncedAudioEl);
+
+      const syncAndPlayAudio = () => {
+        if (!syncedAudioEl || (!syncedAudioEl.src && !audioHlsInstance)) return;
+        if (Math.abs(syncedAudioEl.currentTime - videoEl.currentTime) > 0.35) {
+          syncedAudioEl.currentTime = videoEl.currentTime;
+        }
+        if (!videoEl.paused && syncedAudioEl.paused) {
+          syncedAudioEl.play().catch(() => {});
+        }
+      };
+
+      syncedAudioEl.addEventListener('canplay', syncAndPlayAudio);
+      syncedAudioEl.addEventListener('seeked', () => {
+        if (!videoEl.paused && syncedAudioEl.paused) {
+          syncedAudioEl.play().catch(() => {});
+        }
+      });
+
+      videoEl.addEventListener('play', () => {
+        if (syncedAudioEl && (syncedAudioEl.src || audioHlsInstance)) {
+          syncedAudioEl.currentTime = videoEl.currentTime;
+          syncedAudioEl.play().catch(() => {});
+        }
+      });
+      videoEl.addEventListener('pause', () => {
+        if (syncedAudioEl) syncedAudioEl.pause();
+      });
+      videoEl.addEventListener('seeking', () => {
+        if (syncedAudioEl && (syncedAudioEl.src || audioHlsInstance)) {
+          syncedAudioEl.currentTime = videoEl.currentTime;
+        }
+      });
+      videoEl.addEventListener('seeked', () => {
+        if (syncedAudioEl && (syncedAudioEl.src || audioHlsInstance)) {
+          syncedAudioEl.currentTime = videoEl.currentTime;
+          if (!videoEl.paused) syncedAudioEl.play().catch(() => {});
+        }
+      });
+      videoEl.addEventListener('ratechange', () => {
+        if (syncedAudioEl) syncedAudioEl.playbackRate = videoEl.playbackRate;
+      });
+      videoEl.addEventListener('volumechange', () => {
+        if (syncedAudioEl) {
+          syncedAudioEl.muted = videoEl.muted;
+          syncedAudioEl.volume = videoEl.volume;
+        }
+      });
+      videoEl.addEventListener('waiting', () => {
+        if (syncedAudioEl) syncedAudioEl.pause();
+      });
+      videoEl.addEventListener('playing', syncAndPlayAudio);
+      videoEl.addEventListener('timeupdate', () => {
+        if (!syncedAudioEl || (!syncedAudioEl.src && !audioHlsInstance) || videoEl.paused) return;
+        if (syncedAudioEl.paused && syncedAudioEl.readyState >= 2) {
+          syncedAudioEl.currentTime = videoEl.currentTime;
+          syncedAudioEl.play().catch(() => {});
+        } else if (!syncedAudioEl.paused && Math.abs(syncedAudioEl.currentTime - videoEl.currentTime) > 0.6) {
+          syncedAudioEl.currentTime = videoEl.currentTime;
+        }
+      });
+    }
+
+    if (isAudioHls && typeof Hls !== 'undefined' && Hls.isSupported()) {
+      audioHlsInstance = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60
+      });
+      audioHlsInstance.loadSource(audioProxyUrl);
+      audioHlsInstance.attachMedia(syncedAudioEl);
+    } else {
+      syncedAudioEl.src = audioProxyUrl;
+    }
+
+    syncedAudioEl.muted = videoEl.muted;
+    syncedAudioEl.volume = videoEl.volume;
+    syncedAudioEl.playbackRate = videoEl.playbackRate;
+  }
+
+  function buildProxyUrl(rawUrl, referer, customUa = '') {
+    let u = `/api/stream-proxy?url=${encodeURIComponent(rawUrl)}`;
+    if (referer) u += `&referer=${encodeURIComponent(referer)}`;
+    if (customUa) u += `&ua=${encodeURIComponent(customUa)}`;
+    return u;
+  }
+
+  function playStreamSource(rawUrl, referer, isHlsHint = false, audioUrl = '', customUa = '', audioUa = '', isAudioHls = false) {
+    const proxyUrl = buildProxyUrl(rawUrl, referer, customUa);
+    const isHls = isHlsHint || rawUrl.toLowerCase().includes('.m3u8');
+
+    if (hlsInstance) {
+      hlsInstance.destroy();
+      hlsInstance = null;
+    }
+
+    if (audioUrl) {
+      setupSyncedAudio(buildProxyUrl(audioUrl, referer, audioUa || customUa), isAudioHls || audioUrl.toLowerCase().includes('.m3u8'));
+    }
+
+    if (isHls && typeof Hls !== 'undefined' && Hls.isSupported()) {
+      hlsInstance = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 15,
+        abrEwmaDefaultEstimate: 900000
+      });
+      hlsInstance.loadSource(proxyUrl);
+      hlsInstance.attachMedia(videoEl);
+      hlsInstance.on(Hls.Events.MANIFEST_PARSED, (ev, data) => {
+        if (streamQualities.length === 0) {
+          populateHlsQualities(data && data.levels ? data.levels : hlsInstance.levels);
+        }
+        videoEl.play().catch((err) => {
+          if (err && err.name === 'NotAllowedError') {
+            subStatusText.textContent = '⏸️ Klik tombol Play (▶️) di pemutar video untuk memulai streaming.';
+          }
+        });
+      });
+      hlsInstance.on(Hls.Events.LEVEL_SWITCHED, (ev, data) => {
+        const lvl = hlsInstance.levels && hlsInstance.levels[data.level];
+        if (lvl && lvl.height && isAutoQuality && streamQualities.length === 0) {
+          const autoOpt = selectQuality.querySelector('option[value="auto"]');
+          if (autoOpt) autoOpt.textContent = `Auto (${lvl.height}p)`;
+        }
+      });
+      hlsInstance.on(Hls.Events.ERROR, (ev, data) => {
+        if (data && data.fatal) {
+          subStatusText.textContent = `Stream HLS bermasalah (${data.details || 'network error'}).`;
+        }
+      });
+    } else {
+      videoEl.src = proxyUrl;
+      videoEl.play().catch((err) => {
+        if (err && err.name === 'NotAllowedError') {
+          subStatusText.textContent = '⏸️ Klik tombol Play (▶️) di pemutar video untuk memulai streaming.';
+        }
+      });
+    }
+  }
+
+  function populateHlsQualities(levels) {
+    if (!levels || levels.length <= 1 || !qualityControl || !selectQuality) return;
+    qualityControl.style.display = 'flex';
+    selectQuality.innerHTML = '<option value="auto" selected>Auto (Adaptif)</option>';
+
+    levels.forEach((lvl, idx) => {
+      const label = lvl.height ? `${lvl.height}p` : `Level ${idx + 1}`;
+      const opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = label;
+      selectQuality.appendChild(opt);
+    });
+  }
+
+  function populatePlatformQualities(qualities, initialUrl) {
+    streamQualities = Array.isArray(qualities) ? qualities : [];
+    if (streamQualities.length === 0 || !qualityControl || !selectQuality) return;
+
+    qualityControl.style.display = 'flex';
+    currentQualityIdx = streamQualities.findIndex(q => q.url === initialUrl);
+    if (currentQualityIdx === -1) currentQualityIdx = 0;
+
+    const activeQ = streamQualities[currentQualityIdx];
+    selectQuality.innerHTML = `<option value="auto" selected>Auto (${activeQ ? activeQ.label : 'Adaptif'})</option>`;
+
+    streamQualities.forEach((q, idx) => {
+      const opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = q.label;
+      selectQuality.appendChild(opt);
+    });
+  }
+
+  function switchPlatformQuality(idx, isAutoStepDown = false) {
+    if (idx < 0 || idx >= streamQualities.length || idx === currentQualityIdx) return;
+    const q = streamQualities[idx];
+    const resumeTime = videoEl.currentTime || 0;
+    const wasPaused = videoEl.paused;
+
+    currentQualityIdx = idx;
+
+    const onMeta = () => {
+      videoEl.removeEventListener('loadedmetadata', onMeta);
+      if (resumeTime > 0) {
+        videoEl.currentTime = resumeTime;
+        if (syncedAudioEl) syncedAudioEl.currentTime = resumeTime;
+      }
+      if (!wasPaused) {
+        videoEl.play().catch(() => {});
+      }
+    };
+
+    videoEl.addEventListener('loadedmetadata', onMeta);
+    // Use playStreamSource with q.isHls so m3u8_native qualities play via HLS.js (no format error!)
+    playStreamSource(q.url, streamReferer, Boolean(q.isHls), '', q.userAgent || '', '');
+
+    if (isAutoQuality) {
+      const autoOpt = selectQuality.querySelector('option[value="auto"]');
+      if (autoOpt) autoOpt.textContent = `Auto (${q.label})`;
+    }
+
+    if (isAutoStepDown) {
+      subStatusText.textContent = `⚡ Streaming berat/patah-patah — resolusi otomatis diturunkan ke ${q.label} agar mulus.`;
+    } else {
+      subStatusText.textContent = `Resolusi diubah ke ${q.label}`;
+    }
+  }
+
+  function tryAdaptiveDowngrade() {
+    if (!isAutoQuality) return;
+    const now = Date.now();
+    if (now - lastDowngradeAt < 5000) return;
+
+    if (streamQualities.length === 0 && hlsInstance && hlsInstance.levels && hlsInstance.levels.length > 1) {
+      const cur = hlsInstance.currentLevel >= 0 ? hlsInstance.currentLevel : hlsInstance.nextLevel;
+      if (cur > 0) {
+        lastDowngradeAt = now;
+        const lower = cur - 1;
+        hlsInstance.nextLevel = lower;
+        const h = hlsInstance.levels[lower].height;
+        subStatusText.textContent = `⚡ Streaming berat — kualitas HLS otomatis diturunkan ke ${h ? h + 'p' : 'lebih rendah'}.`;
+      }
+      return;
+    }
+
+    if (streamQualities.length > 1 && currentQualityIdx < streamQualities.length - 1) {
+      lastDowngradeAt = now;
+      switchPlatformQuality(currentQualityIdx + 1, true);
+    }
+  }
+
+  videoEl.addEventListener('waiting', () => {
+    if (downloadId || videoEl.paused) return;
+    const now = Date.now();
+    stallTimestamps = stallTimestamps.filter(t => now - t < 15000);
+    stallTimestamps.push(now);
+
+    if (stallTimestamps.length >= 2) {
+      stallTimestamps = [];
+      tryAdaptiveDowngrade();
+      return;
+    }
+
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      if (!videoEl.paused && videoEl.readyState < 3) {
+        tryAdaptiveDowngrade();
+      }
+    }, 2500);
+  });
+
+  videoEl.addEventListener('playing', () => {
+    clearTimeout(stallTimer);
+  });
+
+  if (selectQuality) {
+    selectQuality.addEventListener('change', () => {
+      const val = selectQuality.value;
+      if (val === 'auto') {
+        isAutoQuality = true;
+        if (hlsInstance && streamQualities.length === 0) hlsInstance.currentLevel = -1;
+        subStatusText.textContent = 'Mode Resolusi: Auto (Adaptif)';
+        return;
+      }
+
+      isAutoQuality = false;
+      const idx = parseInt(val, 10);
+      if (Number.isNaN(idx)) return;
+
+      if (streamQualities.length === 0 && hlsInstance) {
+        hlsInstance.currentLevel = idx;
+        const lvl = hlsInstance.levels && hlsInstance.levels[idx];
+        subStatusText.textContent = `Resolusi dikunci ke ${lvl && lvl.height ? lvl.height + 'p' : 'Level ' + (idx + 1)}`;
+      } else {
+        switchPlatformQuality(idx, false);
+      }
+    });
+  }
+
+  videoEl.addEventListener('error', () => {
+    const err = videoEl.error;
+    const codeMap = {
+      1: 'Pemutaran dibatalkan',
+      2: 'Kesalahan jaringan saat mengambil stream',
+      3: 'Gagal mendekode video',
+      4: 'Format atau sumber stream tidak didukung / diblokir'
+    };
+    const msg = (err && codeMap[err.code]) || 'Gagal memutar stream video';
+    subStatusText.textContent = `❌ ${msg}`;
+  });
+
+  function attachStreamSubtitles(subList) {
+    selectSubtitle.innerHTML = '';
+    const offOpt = document.createElement('option');
+    offOpt.value = '-1';
+    offOpt.textContent = 'Matikan Subtitle';
+    selectSubtitle.appendChild(offOpt);
+
+    if (!subList || subList.length === 0) {
+      subStatusText.textContent = 'Streaming aktif. Subtitle tidak tersedia (bisa muat .SRT/.VTT manual).';
+      selectSubtitle.value = '-1';
+      return;
+    }
+
+    let defaultIndex = -1;
+    subList.forEach((s, idx) => {
+      const trackEl = document.createElement('track');
+      trackEl.kind = 'subtitles';
+      trackEl.label = s.label || `Track ${idx + 1}`;
+      trackEl.srclang = s.lang || 'id';
+      trackEl.src = `/api/stream-proxy?url=${encodeURIComponent(s.url)}`;
+      if (s.isIndonesian && defaultIndex === -1) {
+        trackEl.default = true;
+        defaultIndex = idx;
+      }
+      videoEl.appendChild(trackEl);
+
+      const opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = s.isIndonesian ? `🇮🇩 ${s.label} (Default)` : s.label;
+      if (idx === defaultIndex) opt.selected = true;
+      selectSubtitle.appendChild(opt);
+    });
+
+    if (defaultIndex >= 0) {
+      activateTrackByIndex(defaultIndex);
+      subStatusText.textContent = `✅ Streaming + Subtitle Indonesia aktif: ${subList[defaultIndex].label}`;
+    } else {
+      subStatusText.textContent = 'Streaming aktif. Pilih subtitle atau muat .SRT/.VTT manual.';
+    }
+  }
+
+  async function initPlayer() {
+    if (downloadId) {
+      try {
+        const listRes = await fetch('/api/downloads');
+        if (listRes.ok) {
+          const items = await listRes.json();
+          const item = items.find(d => d.id === downloadId);
+          if (item) {
+            videoTitle.textContent = item.filename || item.pageTitle || 'GrabVideo Player';
+            document.title = `${videoTitle.textContent} - GrabVideo Player`;
+            setupMediaSession(videoTitle.textContent);
+          }
+        }
+      } catch (e) {}
+
+      videoEl.src = `/api/downloads/${encodeURIComponent(downloadId)}/stream`;
+      await loadSubtitles();
+      return;
+    }
+
+    // Live Streaming Mode (?url=...)
+    if (playerBadge) playerBadge.textContent = 'LIVE STREAM';
+    let targetUrl = streamUrlParam;
+    let displayTitle = streamTitle || 'Streaming Video';
+    videoTitle.textContent = displayTitle;
+    document.title = `${displayTitle} - GrabVideo Stream`;
+    setupMediaSession(displayTitle);
+
+    if (isPlatformUrl(targetUrl)) {
+      subStatusText.textContent = 'Mengekstrak stream & subtitle Indonesia dari platform...';
+      try {
+        const res = await fetch(`/api/stream-resolve?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(streamReferer)}`);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.streamUrl) {
+          if (data.title) {
+            videoTitle.textContent = data.title;
+            document.title = `${data.title} - GrabVideo Stream`;
+            setupMediaSession(data.title);
+          }
+          playStreamSource(data.streamUrl, streamReferer, data.isHls, data.audioUrl || '', data.userAgent || '', data.audioUserAgent || '', Boolean(data.audioIsHls));
+          populatePlatformQualities(data.qualities || [], data.streamUrl);
+          attachStreamSubtitles(data.subtitles || []);
+          return;
+        }
+        subStatusText.textContent = `Gagal memuat stream platform: ${data.error || 'format tidak tersedia'}`;
+        return;
+      } catch (e) {
+        subStatusText.textContent = `Gagal menghubungi server stream: ${e.message}`;
+        return;
+      }
+    }
+
+    playStreamSource(targetUrl, streamReferer, false);
+    attachStreamSubtitles([]);
   }
 
   async function loadSubtitles() {
@@ -198,6 +615,8 @@
 
         const pipBody = pipWin.document.body;
         pipBody.style.margin = '0';
+        pipBody.style.height = '100vh';
+        pipBody.style.display = 'flex';
         pipBody.style.background = '#000';
         pipBody.appendChild(videoStage);
 

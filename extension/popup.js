@@ -231,12 +231,15 @@ function renderMedia() {
           </div>
           <span class="format-tag" style="background: ${platColor}22; color: ${platColor};">${platName}</span>
         </div>
-        <div class="card-actions" style="display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px;">
+        <div class="card-actions" style="display: grid; grid-template-columns: 1fr 1fr auto auto; gap: 5px;">
           <button class="btn-action-primary btn-yt-mp4" title="Unduh Video MP4 Kualitas Terbaik">
-            ⚡ MP4 Video
+            ⚡ MP4
           </button>
           <button class="btn-action-primary btn-yt-mp3" style="background: linear-gradient(135deg, #8b5cf6, #6366f1);" title="Unduh Audio MP3">
-            🎵 MP3 Audio
+            🎵 MP3
+          </button>
+          <button class="btn-action-secondary btn-stream" title="Putar Streaming di Player Popup">
+            ▶️
           </button>
           <button class="btn-action-secondary btn-copy" title="Salin URL">
             📋
@@ -270,6 +273,11 @@ function renderMedia() {
         showToast(`Link ${platName} berhasil disalin!`);
       });
 
+      const btnStreamPlat = card.querySelector('.btn-stream');
+      if (btnStreamPlat) {
+        btnStreamPlat.addEventListener('click', () => openStreamPlayer(item.url, item.title || item.filename));
+      }
+
     } else {
       // Generic Video Card
       const props = extractFileProperties(item);
@@ -292,13 +300,16 @@ function renderMedia() {
         </div>
         <div class="card-actions">
           <button class="btn-action-primary" data-index="${index}">
-            ⚡ Download di App
+            ⚡ Unduh
+          </button>
+          <button class="btn-action-secondary btn-stream" data-index="${index}" title="Putar Streaming di Player Popup">
+            ▶️ Stream
           </button>
           <button class="btn-action-secondary btn-browser" data-index="${index}" title="Download via Browser">
-            ⬇️ Browser
+            ⬇️
           </button>
           <button class="btn-action-secondary btn-copy" data-index="${index}" title="Salin URL">
-            📋 Salin
+            📋
           </button>
         </div>
       `;
@@ -324,6 +335,11 @@ function renderMedia() {
 
       const btnBrowser = card.querySelector('.btn-browser');
       btnBrowser.addEventListener('click', () => downloadInBrowser(item));
+
+      const btnStream = card.querySelector('.btn-stream');
+      if (btnStream) {
+        btnStream.addEventListener('click', () => openStreamPlayer(item.url, displayName, item.referer));
+      }
 
       const btnCopy = card.querySelector('.btn-copy');
       btnCopy.addEventListener('click', () => {
@@ -435,6 +451,21 @@ btnDownloadAll.addEventListener('click', async () => {
   }
   showToast(`✅ ${sent} video dikirim ke Windows App!`);
 });
+
+function openStreamPlayer(streamUrl, title = '', referer = '') {
+  const ref = referer || (currentTab ? currentTab.url : '');
+  const playerUrl = `${ENGINE_URL}/player.html?url=${encodeURIComponent(streamUrl)}&referer=${encodeURIComponent(ref)}&title=${encodeURIComponent(title || 'Streaming Video')}`;
+  if (chrome.windows && chrome.windows.create) {
+    chrome.windows.create({
+      url: playerUrl,
+      type: 'popup',
+      width: 920,
+      height: 580
+    });
+  } else {
+    chrome.tabs.create({ url: playerUrl });
+  }
+}
 
 // Open Dashboard
 btnOpenDashboard.addEventListener('click', () => {

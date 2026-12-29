@@ -16,6 +16,13 @@
       </div>
 
       <div class="player-toolbar">
+        <div class="sub-control" id="qualityControl" style="display: none;" title="Pilih Resolusi Video (Auto menurunkan resolusi jika buffering/patah-patah)">
+          <label for="selectQuality">Res:</label>
+          <select id="selectQuality">
+            <option value="auto">Auto (Adaptif)</option>
+          </select>
+        </div>
+
         <div class="sub-control" title="Pilih Subtitle (Default: Indonesia)">
           <label for="selectSubtitle">Sub:</label>
           <select id="selectSubtitle">
@@ -53,6 +60,7 @@
     </footer>
   </div>
 
+  <script src="libs/hls.min.js"></script>
   <script src="player.js"></script>
 </body>
 </html>

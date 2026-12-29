@@ -332,7 +332,7 @@ function createCardElement(item) {
     `;
   }
 
-  // Open file & Player Popup buttons if completed
+  // Open file & Player Popup buttons
   let fileBtns = '';
   if (item.status === 'completed') {
     fileBtns = `
@@ -341,6 +341,12 @@ function createCardElement(item) {
       </button>
       <button class="btn-icon" title="Buka di Pemutar Windows" onclick="openFile('${item.id}')">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+      </button>
+    `;
+  } else if (item.url) {
+    fileBtns = `
+      <button class="btn-icon" title="Putar secara Streaming di Player Popup" onclick="openStreamPopup('${item.id}')">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="14" rx="2"></rect><polygon points="10 8 15 11 10 14 10 8" fill="currentColor"></polygon><line x1="8" y1="21" x2="16" y2="21"></line></svg>
       </button>
     `;
   }
@@ -581,6 +587,20 @@ btnShowAddModal.addEventListener('click', () => {
 btnCloseAddModal.addEventListener('click', () => addModal.classList.remove('active'));
 btnCancelAdd.addEventListener('click', () => addModal.classList.remove('active'));
 
+const btnStreamAdd = document.getElementById('btnStreamAdd');
+if (btnStreamAdd) {
+  btnStreamAdd.addEventListener('click', () => {
+    const url = document.getElementById('inputUrl').value.trim();
+    const filename = document.getElementById('inputFilename').value.trim();
+    if (!url) {
+      showToast('Masukkan URL video terlebih dahulu', 'error');
+      return;
+    }
+    addModal.classList.remove('active');
+    openStreamUrlPopup(url, '', filename || 'Streaming Video');
+  });
+}
+
 addDownloadForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const url = document.getElementById('inputUrl').value.trim();
@@ -703,6 +723,25 @@ function openPlayerPopup(id) {
   const win = window.open(
     url,
     `GrabVideoPlayer_${id}`,
+    'popup=yes,width=920,height=580,resizable=yes,scrollbars=no'
+  );
+  if (!win) {
+    showToast('Popup diblokir browser. Izinkan pop-up untuk aplikasi ini.', 'error');
+  }
+}
+
+function openStreamPopup(id) {
+  const item = downloads.find(d => d.id === id);
+  if (!item || !item.url) return;
+  const referer = (item.headers && item.headers.Referer) || item.pageUrl || '';
+  openStreamUrlPopup(item.url, referer, item.filename || item.pageTitle || 'Streaming Video');
+}
+
+function openStreamUrlPopup(streamUrl, referer = '', title = '') {
+  const url = `/player.html?url=${encodeURIComponent(streamUrl)}&referer=${encodeURIComponent(referer)}&title=${encodeURIComponent(title)}`;
+  const win = window.open(
+    url,
+    `GrabVideoStream_${Date.now()}`,
     'popup=yes,width=920,height=580,resizable=yes,scrollbars=no'
   );
   if (!win) {

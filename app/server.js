@@ -1,4 +1,5 @@
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -372,6 +373,32 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { success: true, deletedCount: removedIds.length, ids: removedIds });
   }
 
+  // API: Stream Proxy for live playback (supports HTTP Range + M3U8 playlist URI rewriting)
+  if (pathname === '/api/stream-proxy' && req.method === 'GET') {
+    const targetUrl = (reqUrl.searchParams.get('url') || '').trim();
+    const referer = (reqUrl.searchParams.get('referer') || '').trim();
+    const customUa = (reqUrl.searchParams.get('ua') || '').trim();
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('Parameter url tidak valid.');
+    }
+    return proxyMediaStream(req, res, targetUrl, referer, 0, customUa);
+  }
+
+  // API: Resolve platform URL (YouTube, Bilibili, TikTok, X, etc.) into playable stream + subtitles
+  if (pathname === '/api/stream-resolve' && req.method === 'GET') {
+    const targetUrl = (reqUrl.searchParams.get('url') || '').trim();
+    const referer = (reqUrl.searchParams.get('referer') || '').trim();
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+      return sendJson(res, 400, { error: 'URL tidak valid.' });
+    }
+    const result = await resolvePlatformStream(targetUrl, referer);
+    if (!result || !result.streamUrl) {
+      return sendJson(res, 404, { error: (result && result.error) || 'Gagal mengekstrak stream video.' });
+    }
+    return sendJson(res, 200, result);
+  }
+
   // API: Stream video file with HTTP Range support for Player Popup
   const streamMatch = pathname.match(/^\/api\/downloads\/([^/]+)\/stream$/);
   if (streamMatch && req.method === 'GET') {
@@ -512,6 +539,286 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404, { 'Content-Type': 'text/plain' });
   res.end('Not Found');
 });
+
+function rewriteM3u8Manifest(manifestText, baseUrl, referer) {
+  const refParam = referer ? `&referer=${encodeURIComponent(referer)}` : '';
+  const toProxy = (uri) => {
+    try {
+      const abs = new URL(uri, baseUrl).href;
+      return `/api/stream-proxy?url=${encodeURIComponent(abs)}${refParam}`;
+    } catch (e) {
+      return uri;
+    }
+  };
+
+  return manifestText.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith('#')) {
+      return line.replace(/URI=(["'])([^"']+)\1/gi, (m, q, uri) => `URI=${q}${toProxy(uri)}${q}`);
+    }
+    return toProxy(trimmed);
+  }).join('\n');
+}
+
+function proxyMediaStream(clientReq, clientRes, targetUrl, referer, redirectCount = 0, customUa = '') {
+  if (redirectCount > 5) {
+    clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
+    return clientRes.end('Terlalu banyak redirect.');
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch (e) {
+    clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
+    return clientRes.end('URL tidak valid.');
+  }
+
+  const isHttps = parsed.protocol === 'https:';
+  const client = isHttps ? https : http;
+  const headers = {
+    'User-Agent': customUa || clientReq.headers['user-agent'] || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': '*/*'
+  };
+  if (referer && !parsed.hostname.includes('googlevideo.com')) headers['Referer'] = referer;
+  if (clientReq.headers.range) headers['Range'] = clientReq.headers.range;
+
+  const upReq = client.request({
+    protocol: parsed.protocol,
+    hostname: parsed.hostname,
+    port: parsed.port || (isHttps ? 443 : 80),
+    path: parsed.pathname + parsed.search,
+    method: 'GET',
+    headers
+  }, (upRes) => {
+    if ([301, 302, 303, 307, 308].includes(upRes.statusCode) && upRes.headers.location) {
+      upRes.resume();
+      const nextUrl = new URL(upRes.headers.location, targetUrl).href;
+      return proxyMediaStream(clientReq, clientRes, nextUrl, referer, redirectCount + 1, customUa);
+    }
+
+    const ct = (upRes.headers['content-type'] || '').toLowerCase();
+    const isM3u8 = ct.includes('mpegurl') || parsed.pathname.toLowerCase().endsWith('.m3u8');
+
+    if (isM3u8 && upRes.statusCode >= 200 && upRes.statusCode < 300) {
+      const chunks = [];
+      upRes.on('data', c => chunks.push(c));
+      upRes.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        const rewritten = rewriteM3u8Manifest(text, targetUrl, referer);
+        clientRes.writeHead(200, {
+          'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-cache'
+        });
+        clientRes.end(rewritten);
+      });
+      return;
+    }
+
+    const respHeaders = {
+      'Content-Type': upRes.headers['content-type'] || 'application/octet-stream',
+      'Access-Control-Allow-Origin': '*',
+      'Accept-Ranges': upRes.headers['accept-ranges'] || 'bytes'
+    };
+    if (upRes.statusCode >= 400) {
+      logger.warn('STREAM PROXY', `HTTP ${upRes.statusCode} untuk ${parsed.hostname}${parsed.pathname}`);
+    }
+    if (upRes.headers['content-length']) respHeaders['Content-Length'] = upRes.headers['content-length'];
+    if (upRes.headers['content-range']) respHeaders['Content-Range'] = upRes.headers['content-range'];
+
+    clientRes.writeHead(upRes.statusCode || 200, respHeaders);
+    upRes.pipe(clientRes);
+  });
+
+  upReq.on('error', (err) => {
+    if (!clientRes.headersSent) {
+      clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
+      clientRes.end('Gagal terhubung ke sumber stream: ' + err.message);
+    }
+  });
+
+  clientReq.on('close', () => {
+    try { upReq.destroy(); } catch (e) {}
+  });
+
+  upReq.end();
+}
+
+async function resolvePlatformStream(targetUrl, referer) {
+  const ytDlpPath = path.join(__dirname, 'bin', 'yt-dlp.exe');
+  if (!fs.existsSync(ytDlpPath)) {
+    return { streamUrl: targetUrl, subtitles: [] };
+  }
+
+  return new Promise((resolve) => {
+    const args = [
+      '--dump-single-json',
+      '--no-playlist',
+      '--no-warnings',
+      '--js-runtimes', `node:${process.execPath}`
+    ];
+    if (referer && !/youtube\.com|youtu\.be/i.test(targetUrl)) {
+      args.push('--referer', referer);
+    }
+    args.push(targetUrl);
+
+    const proc = spawn(ytDlpPath, args, {
+      windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
+    });
+
+    let out = '';
+    let errOut = '';
+    const timer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch (e) {}
+      resolve({ error: 'Timeout saat membaca stream platform.' });
+    }, 25000);
+
+    proc.stdout.on('data', d => { out += d.toString(); });
+    proc.stderr.on('data', d => { errOut += d.toString(); });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || !out.trim()) {
+        return resolve({ error: errOut.trim() || 'Stream platform tidak ditemukan.' });
+      }
+      try {
+        const info = JSON.parse(out);
+        let streamUrl = '';
+        let audioUrl = '';
+        let userAgent = (info.http_headers && info.http_headers['User-Agent']) || '';
+        let audioUserAgent = userAgent;
+        const formats = Array.isArray(info.formats) ? info.formats : [];
+        const jsChallengeFailed = /Signature solving failed|n challenge solving failed/i.test(errOut);
+        const qualitiesMap = new Map();
+
+        const inferMuxedHeight = (f) => {
+          if (f.height && f.height >= 144) return f.height;
+          const fid = String(f.format_id || '').toLowerCase();
+          if (fid === 'hd' || fid.includes('720')) return 720;
+          if (fid === 'sd' || fid.includes('480')) return 480;
+          return 0;
+        };
+
+        const recordQuality = (f, hasAudio) => {
+          const h = inferMuxedHeight(f);
+          if (!f || !f.url || !h || h < 144 || h > 1080) return;
+          const isHlsFmt = f.protocol === 'm3u8_native' || f.url.includes('.m3u8');
+          const isH264Mp4 = f.ext === 'mp4' && (!(f.vcodec) || (f.vcodec || '').includes('avc1'));
+          // When JS challenge failed on YouTube, prioritize m3u8_native H.264 to avoid HTTP 403
+          const protoScore = jsChallengeFailed
+            ? (isHlsFmt ? 500 : (f.protocol === 'https' ? 10 : 0))
+            : (f.protocol === 'https' ? 500 : (isHlsFmt ? 300 : 0));
+          const score = (hasAudio ? 1000 : 0) + protoScore + (isH264Mp4 ? 100 : 0) + (f.tbr || 0) / 10000;
+          const prev = qualitiesMap.get(h);
+          if (!prev || score > prev.score) {
+            const fid = String(f.format_id || '').toLowerCase();
+            const label = fid === 'hd' ? '720p (HD)' : fid === 'sd' ? '480p (SD)' : `${h}p`;
+            qualitiesMap.set(h, {
+              height: h,
+              label,
+              url: f.url,
+              isHls: isHlsFmt,
+              userAgent: (f.http_headers && f.http_headers['User-Agent']) || userAgent,
+              hasAudio,
+              score
+            });
+          }
+        };
+
+        // 1. Prefer pre-muxed video+audio format (including Facebook sd/hd where vcodec/acodec are undefined)
+        const muxed = formats.filter(f => {
+          if (!f.url) return false;
+          const hasExplicitMuxed = f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none';
+          const isFacebookMuxed = (!f.vcodec && !f.acodec) && (f.format_id === 'hd' || f.format_id === 'sd' || f.ext === 'mp4');
+          return hasExplicitMuxed || isFacebookMuxed;
+        });
+        muxed.forEach(f => recordQuality(f, true));
+
+        if (muxed.length > 0) {
+          const sortedMuxed = muxed.slice().sort((a, b) => inferMuxedHeight(b) - inferMuxedHeight(a));
+          const preferred = sortedMuxed.find(f => inferMuxedHeight(f) <= 720) || sortedMuxed[0];
+          streamUrl = preferred.url;
+          userAgent = (preferred.http_headers && preferred.http_headers['User-Agent']) || userAgent;
+        } else {
+          // 2. Separate video + audio: if JS challenge failed on YouTube, prefer m3u8_native HLS (no 403!)
+          const videoOnly = formats.filter(f => f.vcodec && f.vcodec !== 'none' && (!f.acodec || f.acodec === 'none') && f.url);
+          videoOnly.forEach(f => recordQuality(f, false));
+
+          const qualList = Array.from(qualitiesMap.values()).sort((a, b) => b.height - a.height);
+          const chosenVideo = qualList.find(q => q.height <= 720) || qualList[0];
+
+          const audioOnly = formats.filter(f => (!f.vcodec || f.vcodec === 'none') && f.acodec && f.acodec !== 'none' && f.url);
+          const hlsAudio = audioOnly.filter(f => f.protocol === 'm3u8_native' || f.url.includes('.m3u8')).sort((a, b) => (b.abr || 0) - (a.abr || 0));
+          const m4aAudio = audioOnly.filter(f => f.protocol === 'https' && f.ext === 'm4a').sort((a, b) => (b.abr || 0) - (a.abr || 0));
+          const httpsAudio = audioOnly.filter(f => f.protocol === 'https').sort((a, b) => (b.abr || 0) - (a.abr || 0));
+          const chosenAudio = jsChallengeFailed
+            ? (hlsAudio[0] || m4aAudio[0] || httpsAudio[0] || audioOnly[audioOnly.length - 1])
+            : (m4aAudio[0] || hlsAudio[0] || httpsAudio[0] || audioOnly[audioOnly.length - 1]);
+
+          if (chosenVideo) {
+            streamUrl = chosenVideo.url;
+            userAgent = chosenVideo.userAgent || userAgent;
+          }
+          if (chosenAudio) {
+            audioUrl = chosenAudio.url;
+            audioUserAgent = (chosenAudio.http_headers && chosenAudio.http_headers['User-Agent']) || userAgent;
+          }
+        }
+
+        const qualities = Array.from(qualitiesMap.values())
+          .sort((a, b) => b.height - a.height)
+          .map(({ score, ...rest }) => rest);
+
+        if (!streamUrl && info.url) {
+          streamUrl = info.url;
+        }
+
+        const subtitles = [];
+        const addSubGroup = (group, isAuto) => {
+          if (!group || typeof group !== 'object') return;
+          for (const [lang, list] of Object.entries(group)) {
+            if (!Array.isArray(list)) continue;
+            const vtt = list.find(s => s.ext === 'vtt' && s.url) || list.find(s => s.url);
+            if (!vtt) continue;
+            const indo = isIndonesianSub(lang, vtt.name || lang);
+            if (indo || lang.startsWith('en')) {
+              subtitles.push({
+                lang: indo ? 'id' : lang,
+                label: `${indo ? 'Indonesia' : lang.toUpperCase()}${isAuto ? ' (Auto)' : ''}`,
+                url: vtt.url,
+                isIndonesian: indo
+              });
+            }
+          }
+        };
+
+        addSubGroup(info.subtitles, false);
+        addSubGroup(info.automatic_captions, true);
+        subtitles.sort((a, b) => (b.isIndonesian ? 1 : 0) - (a.isIndonesian ? 1 : 0));
+
+        resolve({
+          streamUrl,
+          audioUrl,
+          audioIsHls: Boolean(audioUrl && audioUrl.includes('.m3u8')),
+          userAgent,
+          audioUserAgent,
+          qualities,
+          title: info.title || '',
+          isHls: Boolean(streamUrl && streamUrl.includes('.m3u8')),
+          subtitles
+        });
+      } catch (e) {
+        resolve({ error: 'Gagal mem-parsing metadata stream.' });
+      }
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve({ error: 'Gagal menjalankan yt-dlp.' });
+    });
+  });
+}
 
 function isIndonesianSub(lang = '', title = '') {
   const l = String(lang).toLowerCase().trim();

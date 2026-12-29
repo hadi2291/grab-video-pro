@@ -83,6 +83,20 @@
       };
     }
 
+    // 4. Facebook Reel / Watch / Video Page
+    if ((host.includes('facebook.com') && (/^\/(?:reel\/|watch|share\/[vr]\/)/.test(path) || /\/videos\/\d+/i.test(path))) || host.includes('fb.watch')) {
+      const title = getCleanPageTitle() || 'Facebook Video';
+      return {
+        url: currentUrl,
+        filename: `${title}.mp4`,
+        title: title,
+        format: 'FACEBOOK',
+        platform: 'FACEBOOK',
+        platformColor: '#1877f2',
+        isPlatform: true
+      };
+    }
+
     return null;
   }
 
