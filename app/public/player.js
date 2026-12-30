@@ -19,6 +19,9 @@
   const btnPip = document.getElementById('btnPip');
   const subtitleOverlay = document.getElementById('subtitleOverlay');
   const subStatusText = document.getElementById('subStatusText');
+  const btnMuteToggle = document.getElementById('btnMuteToggle');
+  const volumeSlider = document.getElementById('volumeSlider');
+  const volumePct = document.getElementById('volumePct');
 
   let activeTextTrack = null;
   let pipWindowRef = null;
@@ -31,6 +34,8 @@
   let stallTimer = null;
   let stallTimestamps = [];
   let lastDowngradeAt = 0;
+  let lastSeekAt = 0;
+  let isSwitchingQuality = false;
 
   if (!downloadId && !streamUrlParam) {
     videoTitle.textContent = 'ID atau URL Video Tidak Valid';
@@ -293,17 +298,24 @@
     const resumeTime = videoEl.currentTime || 0;
     const wasPaused = videoEl.paused;
 
+    isSwitchingQuality = true;
     currentQualityIdx = idx;
 
     const onMeta = () => {
       videoEl.removeEventListener('loadedmetadata', onMeta);
       if (resumeTime > 0) {
+        lastSeekAt = Date.now();
         videoEl.currentTime = resumeTime;
         if (syncedAudioEl) syncedAudioEl.currentTime = resumeTime;
       }
       if (!wasPaused) {
         videoEl.play().catch(() => {});
+        if (syncedAudioEl && (syncedAudioEl.src || audioHlsInstance)) {
+          syncedAudioEl.currentTime = resumeTime;
+          syncedAudioEl.play().catch(() => {});
+        }
       }
+      setTimeout(() => { isSwitchingQuality = false; }, 1500);
     };
 
     videoEl.addEventListener('loadedmetadata', onMeta);
@@ -345,8 +357,21 @@
     }
   }
 
+  videoEl.addEventListener('seeking', () => {
+    lastSeekAt = Date.now();
+    clearTimeout(stallTimer);
+  });
+
+  videoEl.addEventListener('seeked', () => {
+    lastSeekAt = Date.now();
+    stallTimestamps = [];
+    clearTimeout(stallTimer);
+  });
+
   videoEl.addEventListener('waiting', () => {
-    if (downloadId || videoEl.paused) return;
+    if (downloadId || videoEl.paused || videoEl.seeking || isSwitchingQuality) return;
+    if (Date.now() - lastSeekAt < 6000) return;
+
     const now = Date.now();
     stallTimestamps = stallTimestamps.filter(t => now - t < 15000);
     stallTimestamps.push(now);
@@ -359,10 +384,10 @@
 
     clearTimeout(stallTimer);
     stallTimer = setTimeout(() => {
-      if (!videoEl.paused && videoEl.readyState < 3) {
+      if (!videoEl.paused && !videoEl.seeking && !isSwitchingQuality && (Date.now() - lastSeekAt >= 6000) && videoEl.readyState < 3) {
         tryAdaptiveDowngrade();
       }
-    }, 2500);
+    }, 3500);
   });
 
   videoEl.addEventListener('playing', () => {
@@ -469,6 +494,9 @@
     // Live Streaming Mode (?url=...)
     if (playerBadge) playerBadge.textContent = 'LIVE STREAM';
     let targetUrl = streamUrlParam;
+    if (/fbcdn\.net|bilivideo\.com/i.test(targetUrl) && isPlatformUrl(streamReferer)) {
+      targetUrl = streamReferer;
+    }
     let displayTitle = streamTitle || 'Streaming Video';
     videoTitle.textContent = displayTitle;
     document.title = `${displayTitle} - GrabVideo Stream`;
@@ -552,6 +580,46 @@
       subStatusText.textContent = 'Tidak ada subtitle tertanam. Anda bisa muat .SRT/.VTT manual.';
     }
   }
+
+  function updateSoundUI() {
+    const isMuted = videoEl.muted || videoEl.volume === 0;
+    const pct = isMuted ? 0 : Math.round(videoEl.volume * 100);
+    if (btnMuteToggle) btnMuteToggle.textContent = isMuted ? '🔇' : (pct < 50 ? '🔉' : '🔊');
+    if (volumeSlider) volumeSlider.value = String(pct);
+    if (volumePct) volumePct.textContent = `${pct}%`;
+  }
+
+  function applyVolume(vol, muted) {
+    videoEl.volume = vol;
+    videoEl.muted = muted;
+    if (syncedAudioEl) {
+      syncedAudioEl.volume = vol;
+      syncedAudioEl.muted = muted;
+      if (!videoEl.paused && syncedAudioEl.paused && (syncedAudioEl.src || audioHlsInstance)) {
+        syncedAudioEl.currentTime = videoEl.currentTime;
+        syncedAudioEl.play().catch(() => {});
+      }
+    }
+    updateSoundUI();
+  }
+
+  if (btnMuteToggle) {
+    btnMuteToggle.addEventListener('click', () => {
+      const nextMuted = !(videoEl.muted || videoEl.volume === 0);
+      const nextVol = (!nextMuted && videoEl.volume === 0) ? 1 : videoEl.volume;
+      applyVolume(nextVol, nextMuted);
+    });
+  }
+
+  if (volumeSlider) {
+    volumeSlider.addEventListener('input', () => {
+      const val = Math.max(0, Math.min(100, parseInt(volumeSlider.value, 10) || 0));
+      applyVolume(val / 100, val === 0);
+    });
+  }
+
+  videoEl.addEventListener('volumechange', updateSoundUI);
+  updateSoundUI();
 
   selectSubtitle.addEventListener('change', () => {
     const idx = parseInt(selectSubtitle.value, 10);

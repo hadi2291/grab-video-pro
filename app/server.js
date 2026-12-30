@@ -442,7 +442,10 @@ const server = http.createServer(async (req, res) => {
         'Content-Type': contentType,
         'Access-Control-Allow-Origin': '*'
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on('error', () => { if (!res.writableEnded) res.end(); });
+      res.on('close', () => { try { stream.destroy(); } catch (e) {} });
+      stream.pipe(res);
     } else {
       res.writeHead(200, {
         'Content-Length': fileSize,
@@ -450,7 +453,10 @@ const server = http.createServer(async (req, res) => {
         'Content-Type': contentType,
         'Access-Control-Allow-Origin': '*'
       });
-      fs.createReadStream(filePath).pipe(res);
+      const stream = fs.createReadStream(filePath);
+      stream.on('error', () => { if (!res.writableEnded) res.end(); });
+      res.on('close', () => { try { stream.destroy(); } catch (e) {} });
+      stream.pipe(res);
     }
     return;
   }
@@ -632,15 +638,23 @@ function proxyMediaStream(clientReq, clientRes, targetUrl, referer, redirectCoun
     upRes.pipe(clientRes);
   });
 
+  upReq.setTimeout(15000, () => {
+    try { upReq.destroy(new Error('Upstream stream timeout')); } catch (e) {}
+  });
+
   upReq.on('error', (err) => {
     if (!clientRes.headersSent) {
       clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
       clientRes.end('Gagal terhubung ke sumber stream: ' + err.message);
+    } else if (!clientRes.writableEnded) {
+      try { clientRes.end(); } catch (e) {}
     }
   });
 
-  clientReq.on('close', () => {
-    try { upReq.destroy(); } catch (e) {}
+  clientRes.on('close', () => {
+    if (!clientRes.writableEnded) {
+      try { upReq.destroy(); } catch (e) {}
+    }
   });
 
   upReq.end();

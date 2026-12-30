@@ -452,9 +452,32 @@ btnDownloadAll.addEventListener('click', async () => {
   showToast(`✅ ${sent} video dikirim ke Windows App!`);
 });
 
+function isSocialVideoPageUrl(urlStr) {
+  if (!urlStr) return false;
+  try {
+    const u = new URL(urlStr);
+    const h = u.hostname.toLowerCase();
+    const p = u.pathname.toLowerCase();
+    if (h.includes('facebook.com') && (/^\/(?:reel\/|watch|share\/[vr]\/)/.test(p) || /\/videos\/\d+/i.test(p))) return true;
+    if (h.includes('fb.watch')) return true;
+    if (h.includes('instagram.com') && /^\/(?:reel|reels|p|tv)\//.test(p)) return true;
+    if (h.includes('tiktok.com') && /\/(?:video|photo)\/\d+/.test(p)) return true;
+    if ((h.includes('x.com') || h.includes('twitter.com')) && /\/status\/\d+/.test(p)) return true;
+    if (h.includes('bilibili.tv') && /\/(?:play|video)\/\d+/.test(p)) return true;
+    if (h.includes('youtube.com') && (p === '/watch' || p.startsWith('/shorts/'))) return true;
+    if (h.includes('youtu.be') && p.length > 1) return true;
+  } catch (e) {}
+  return false;
+}
+
 function openStreamPlayer(streamUrl, title = '', referer = '') {
-  const ref = referer || (currentTab ? currentTab.url : '');
-  const playerUrl = `${ENGINE_URL}/player.html?url=${encodeURIComponent(streamUrl)}&referer=${encodeURIComponent(ref)}&title=${encodeURIComponent(title || 'Streaming Video')}`;
+  const tabUrl = currentTab ? currentTab.url : '';
+  const ref = referer || tabUrl;
+  // If user clicked Stream on a sniffed DASH video-only CDN fragment (e.g. fbcdn.net) from a social video page, resolve the page URL so audio is included
+  const isCdnFragment = /fbcdn\.net|bilivideo\.com|googlevideo\.com/i.test(streamUrl);
+  const effectiveUrl = (isCdnFragment && isSocialVideoPageUrl(tabUrl)) ? tabUrl : streamUrl;
+
+  const playerUrl = `${ENGINE_URL}/player.html?url=${encodeURIComponent(effectiveUrl)}&referer=${encodeURIComponent(ref)}&title=${encodeURIComponent(title || 'Streaming Video')}`;
   if (chrome.windows && chrome.windows.create) {
     chrome.windows.create({
       url: playerUrl,
